@@ -12,32 +12,56 @@ permissions:
   # OIDC 必需：npm 用它换取一次性的发布凭据，取代长期 NPM_TOKEN。
   id-token: write
 
+# 同一仓库的发布串行化，避免并发推标签时两次发布互相覆盖。
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          # Trusted Publishing 要求 Node >= 22.14.0、npm >= 11.5.1。
+          # Trusted Publishing 要求 Node >= 22.14.0。
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
-          # 发布构建不走依赖缓存，避免缓存串味。
+          # 发布构建不走依赖缓存，避免缓存串味（npm 官方 trusted publishing 示例同款设置）。
           package-manager-cache: false
 
       - name: Upgrade npm for trusted publishing
         # Node 22 自带 npm 10.x，不满足 OIDC 发布要求的 11.5.1+。
-        run: npm install -g npm@latest && npm --version
+        # npm@latest 目前是 npm 12，engines 要求 Node ^22.22.2；若跑在更旧的 22.x 上，
+        # 回退到 npm 11（同样支持 trusted publishing）。
+        run: npm install -g npm@latest || npm install -g npm@11
+
+
+      - name: Verify npm supports trusted publishing
+        # 上游若把 npm 预装版本改回 10.x，这里提前失败，别等到 publish 才报错。
+        run: |
+          REQUIRED="11.5.1"
+          ACTUAL="$(npm --version)"
+          echo "npm=$ACTUAL required>=$REQUIRED"
+          if [ "$(printf '%s\n%s\n' "$REQUIRED" "$ACTUAL" | sort -V | head -1)" != "$REQUIRED" ]; then
+            echo "::error::npm $ACTUAL 低于 trusted publishing 要求的 $REQUIRED"
+            exit 1
+          fi
 
       - name: Install dependencies
+        # 仓库有 package-lock.json，用 npm ci 保证依赖树可复现。
         run: npm ci
 
       - name: Run tests
-        # 发布前必须全绿：本轮把测试从 46 条扩到 121 条。
+        # 发布前必须全绿；test 脚本缺失会直接失败，不静默跳过。
         run: npm test
+
+      - name: Build if the package defines a build step
+        run: npm run build --if-present
 
       - name: Verify tag matches package.json version
         # 防止打了 v0.5.0 却发布 0.4.9 这类错配。
@@ -51,6 +75,21 @@ jobs:
             echo "::error::标签版本 $TAG_VERSION 与 package.json 版本 $PKG_VERSION 不一致"
             exit 1
           fi
+
+      - name: Verify package contents
+        # 打包清单异常（少文件、误带 node_modules）在发布前暴露。
+        run: npm pack --dry-run
+
+      - name: Guard against republishing an existing version
+        # npm 对已存在版本会直接报 E403；这里先给出可读的失败原因。
+        run: |
+          NAME="$(node -p "require('./package.json').name")"
+          VERSION="$(node -p "require('./package.json').version")"
+          if npm view "$NAME@$VERSION" version >/dev/null 2>&1; then
+            echo "::error::$NAME@$VERSION 已存在于 npm，请先升级 package.json 版本"
+            exit 1
+          fi
+          echo "$NAME@$VERSION 尚未发布，继续。"
 
       - name: Publish to npm
         # 无需 token：npm CLI 自动检测 OIDC 环境并换取短期凭据。
