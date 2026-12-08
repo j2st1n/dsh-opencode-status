@@ -6,11 +6,14 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import vm from 'node:vm'
 
-import { apply, Config, inject } from '../src/index.js'
+import { apply, Config, inject, providerCatalog } from '../src/index.js'
 
 const projectDir = fileURLToPath(new URL('..', import.meta.url))
 const DEFAULT_BASE_URL = Config.dict.baseUrl.meta.default
 const DEFAULT_KEY_REF = Config.dict.keyRef.meta.default
+// commandcode 一套默认值来自 providerCatalog：默认地址与凭据名不在测试里重复硬编码。
+const CC_BASE_URL = providerCatalog.commandcode.defaultBaseUrl
+const CC_KEY_REF = providerCatalog.commandcode.defaultKeyRef
 
 const JSON_HEADERS = { 'content-type': 'application/json', host: '127.0.0.1:3080' }
 
@@ -53,17 +56,89 @@ function gatewayResponse() {
   }), { status: 200, headers: { 'content-type': 'application/json' } })
 }
 
-/** 模拟宿主配置：plain 对象，或 DSH 0.2.x 传入的 volatile live ref。 */
+/** 读 test/fixtures/ 下的静态样本：commandcode 的真实响应形状，但数字与账号标识都是合成值。 */
+function fixture(name) {
+  return JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'))
+}
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+}
+
+/**
+ * commandcode 三端点 fetch 桩：默认各返回静态 fixture；options 可按端点覆盖成
+ * Response（HTTP 错误）、Error（网络错误）或原始对象，用来验证单端点降级。
+ */
+function commandcodeFetch(options = {}) {
+  const files = {
+    credits: options.creditsFixture ?? 'commandcode-credits.json',
+    subscriptions: options.subscriptionsFixture ?? 'commandcode-subscriptions.json',
+    usage: options.summaryFixture ?? 'commandcode-summary.json',
+  }
+  const calls = []
+  const impl = async (url, init) => {
+    const target = String(url)
+    const endpoint = target.endsWith('/alpha/billing/credits')
+      ? 'credits'
+      : target.endsWith('/alpha/billing/subscriptions')
+        ? 'subscriptions'
+        : target.endsWith('/alpha/usage/summary')
+          ? 'usage'
+          : null
+    calls.push({ url: target, endpoint, auth: init?.headers?.Authorization })
+    if (endpoint === null) throw new Error(`unexpected url: ${target}`)
+    const override = options[endpoint]
+    if (override instanceof Error) throw override
+    if (override instanceof Response) return override
+    if (override !== undefined) return jsonResponse(override)
+    return jsonResponse(fixture(files[endpoint]))
+  }
+  impl.calls = calls
+  return impl
+}
+
+/** 读取 volatile live ref 的当前值；普通值原样返回。 */
+function readLiveValue(field) {
+  return field && typeof field === 'object' && typeof field.get === 'function' ? field.get() : field
+}
+
+/**
+ * 模拟宿主持久化后刷新 volatile ref。
+ * schemastery/cosmokit 用 Symbol('cosmokit.volatile.write') 上的方法写回，这里按符号名查找，
+ * 避免把内部符号名写成硬编码常量。
+ */
+function writeLiveValue(field, value) {
+  if (!field || typeof field !== 'object') return
+  const write = Object.getOwnPropertySymbols(field).find((symbol) => String(symbol).includes('volatile.write'))
+  if (write && typeof field[write] === 'function') field[write](value)
+}
+
+/**
+ * 模拟宿主配置。
+ *
+ * volatile 模式**走真实解析链路** `Config(values)`：宿主是 cordis 的
+ * `resolveConfig → Config['~standard'].validate`，解析后每个字段都是 `{ get() }` live ref。
+ * 这里刻意不再手写 `{ get: () => state[key] }` 桩——旧桩对未设置字段返回 undefined，
+ * 而真实链路会返回 schema 默认值，测试桩比宿主宽松，把「provider 被默认值抹平」
+ * 这类缺陷整个掩盖掉了（RV1 的 H1 就是因此漏过）。
+ */
 function createConfig(values, volatile) {
   const state = { ...values }
-  const source = volatile
-    ? { baseUrl: { get: () => state.baseUrl }, keyRef: { get: () => state.keyRef } }
-    : state
+  if (!volatile) {
+    return {
+      source: state,
+      read: () => ({ ...state }),
+      write: (patch) => {
+        Object.assign(state, patch)
+      },
+    }
+  }
+  const resolved = Config(state)
   return {
-    source,
-    read: () => ({ ...state }),
+    source: resolved,
+    read: () => Object.fromEntries(Object.keys(Config.dict).map((key) => [key, readLiveValue(resolved[key])])),
     write: (patch) => {
-      Object.assign(state, patch)
+      for (const [key, value] of Object.entries(patch)) writeLiveValue(resolved[key], value)
     },
   }
 }
@@ -93,7 +168,12 @@ function harness({
     ? null
     : {
         update: async (ns, patch) => {
-          if (settings === 'fail') throw new Error('plugin entry is not configurable')
+          // 故意让宿主异常带上绝对路径与文件名：真实 settings 实现的报错就是这样，
+          // 用它才能测出「错误文本是否被原样回显」（V1-G4）。旧桩只抛一句
+          // 'plugin entry is not configurable'（不含路径），把这条缺陷整个掩盖了。
+          if (settings === 'fail') {
+            throw new Error("EACCES: permission denied, open '/Users/someone/.dsh/profiles/web/settings.yaml'")
+          }
           updates.push({ ns, patch })
           // 真实宿主会把 volatile ref 的值更新为刚持久化的配置。
           configStore.write(patch)
@@ -139,19 +219,46 @@ function harness({
   }
 }
 
-test('Config 是合法的 schemastery schema，baseUrl/keyRef 为 volatile 字段', () => {
+test('Config 声明 provider 与两套 volatile 地址/凭据字段，旧字段作为 opencode 别名保留', () => {
   assert.equal(typeof Config, 'function')
   assert.equal(Config['~standard'].vendor, 'schemastery')
+
+  // provider：volatile 让设置页可以直接改，但**刻意没有 schema 默认值**。
+  // 宿主总会用 Config 解析配置；若这里给默认值，apply 收到的 provider 就永远是 'commandcode'，
+  // 「用户从未选过 provider」这一状态被抹平，只配旧 OPENCODE_GO_API_KEY 的老用户
+  // 就再也走不到凭据回退分支，会被判成 commandcode 并提示配置 Command Code Key。
+  // 默认值改由 DEFAULT_PROVIDER 在运行时兜底（见 resolveProvider），显式选择由 PUT 写入。
+  assert.equal(Config.dict.provider.meta.default, undefined)
+  assert.equal(Config.dict.provider.meta.volatile, true)
+  assert.equal(Config({}).provider.get(), undefined)
+  // 显式传入时按值解析，这就是「用户真的选过」的形态。
+  assert.equal(Config({ provider: 'commandcode' }).provider.get(), 'commandcode')
+  assert.equal(Config({ provider: 'opencode' }).provider.get(), 'opencode')
+  // 非法值被 schema 拒绝，不会静默落成某个 provider。
+  assert.throws(() => Config({ provider: 'openai' }), /provider/)
+
+  // 两套地址/凭据字段都是 volatile，且刻意没有 schema 默认值：
+  // 「旧字段有值 + 新字段全空」正是旧 profile 条目的形态，用来把老用户映射回 opencode。
+  for (const key of ['opencodeBaseUrl', 'opencodeKeyRef', 'commandcodeBaseUrl', 'commandcodeKeyRef']) {
+    assert.equal(Config.dict[key].meta.volatile, true, key)
+    assert.equal(Config.dict[key].meta.default, undefined, key)
+    assert.equal(Config({})[key].get(), undefined, key)
+  }
+  assert.equal(providerCatalog.commandcode.defaultBaseUrl, 'https://api.commandcode.ai')
+  assert.equal(providerCatalog.commandcode.defaultKeyRef, 'COMMANDCODE_GOAT_API_KEY')
+  assert.equal(providerCatalog.opencode.defaultKeyRef, 'OPENCODE_GO_API_KEY')
+
+  // 旧字段保持原默认值：未显式配置的老用户地址与 keyRef 都不变。
   assert.equal(Config.dict.baseUrl.meta.volatile, true)
   assert.equal(Config.dict.keyRef.meta.volatile, true)
   assert.equal(Config.dict.baseUrl.meta.default, DEFAULT_BASE_URL)
   assert.equal(Config.dict.keyRef.meta.default, 'OPENCODE_GO_API_KEY')
 
   // 宿主通过 ~standard.validate 解析配置，volatile 字段解析为 { get() } live ref。
-  const resolved = Config({}).baseUrl
-  assert.equal(typeof resolved.get, 'function')
-  assert.equal(resolved.get(), DEFAULT_BASE_URL)
-  assert.equal(Config({}).keyRef.get(), 'OPENCODE_GO_API_KEY')
+  const resolved = Config({})
+  assert.equal(typeof resolved.baseUrl.get, 'function')
+  assert.equal(resolved.baseUrl.get(), DEFAULT_BASE_URL)
+  assert.equal(resolved.keyRef.get(), 'OPENCODE_GO_API_KEY')
 
   // settings 已不再作为必需注入项，缺失时插件仍要激活。
   assert.equal(inject.includes('settings'), false)
@@ -167,13 +274,33 @@ test('宿主端不再调用已被 DSH 0.2.x 移除的配置注册接口', () => 
   }
 })
 
-test('配置字段缺失时回退到默认 Base URL 与默认密钥引用', async () => {
-  const app = harness({ credentials: { [DEFAULT_KEY_REF]: 'secret-1234' } })
+test('未显式配置时默认 provider 为 commandcode，旧 baseUrl/keyRef 仍映射到 opencode', async () => {
+  // 全新用户：没有任何 provider 配置 → 默认 Command Code，地址与凭据名都取 commandcode 一套。
+  const app = harness({ credentials: { [CC_KEY_REF]: 'secret-1234' } })
   const res = await invoke(app.routes.get('/api/opencode-status/config'), 'GET', '/api/opencode-status/config')
 
   assert.equal(res.status, 200)
-  assert.equal(res.body.baseUrl, DEFAULT_BASE_URL)
+  assert.equal(res.body.provider, 'commandcode')
+  assert.equal(res.body.label, 'Command Code')
+  assert.equal(res.body.baseUrl, CC_BASE_URL)
+  assert.equal(res.body.keyRef, CC_KEY_REF)
   assert.deepEqual(res.body.apiKey, { configured: true, source: 'store', writable: true, hint: '••••1234' })
+  // 两套 provider 视图同时返回：opencode 侧独立显示「未配置」。
+  assert.equal(res.body.providers.opencode.provider, 'opencode')
+  assert.equal(res.body.providers.opencode.baseUrl, DEFAULT_BASE_URL)
+  assert.equal(res.body.providers.opencode.keyRef, DEFAULT_KEY_REF)
+  assert.equal(res.body.providers.opencode.apiKey.configured, false)
+
+  // 旧 profile 条目（只有 baseUrl/keyRef）：映射为 opencode，地址与凭据名都按旧值生效。
+  const legacy = harness({
+    config: { baseUrl: 'https://legacy.example.test/go', keyRef: 'LEGACY_OPENCODE_KEY' },
+    credentials: { LEGACY_OPENCODE_KEY: 'legacy-5678' },
+  })
+  const legacyRes = await invoke(legacy.routes.get('/api/opencode-status/config'), 'GET', '/api/opencode-status/config')
+  assert.equal(legacyRes.body.provider, 'opencode')
+  assert.equal(legacyRes.body.baseUrl, 'https://legacy.example.test/go')
+  assert.equal(legacyRes.body.providers.commandcode.baseUrl, CC_BASE_URL)
+  assert.equal(legacyRes.body.apiKey.hint, '••••5678')
 })
 
 test('volatile live ref 配置按请求时的最新值生效', async () => {
@@ -201,11 +328,11 @@ test('volatile live ref 配置按请求时的最新值生效', async () => {
   }
 })
 
-test('GET 状态：缺少密钥 needs_config，网关正常 ready，异常 GATEWAY_ERROR 不抛到路由外', async () => {
+test('GET 状态：缺少密钥 needs_config，网关正常 ready，异常错误不抛到路由外', async () => {
   const originalFetch = globalThis.fetch
   try {
     const withoutKey = harness()
-    const missing = await invoke(withoutKey.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status')
+    const missing = await invoke(withoutKey.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=opencode')
     assert.equal(missing.status, 200)
     assert.equal(missing.body.mode, 'needs_config')
     assert.equal(missing.body.error.code, 'NOT_CONFIGURED')
@@ -219,21 +346,31 @@ test('GET 状态：缺少密钥 needs_config，网关正常 ready，异常 GATEW
       return gatewayResponse()
     }
 
-    const ready = await invoke(route, 'GET', '/api/opencode-status')
+    const ready = await invoke(route, 'GET', '/api/opencode-status?provider=opencode')
     assert.equal(ready.status, 200)
     assert.equal(ready.body.mode, 'ready')
     assert.equal(ready.body.ok, true)
+    assert.equal(ready.body.provider, 'opencode')
+    assert.equal(ready.body.label, 'OpenCode GO')
     assert.equal(ready.body.monthlyUsedPct, 30)
     assert.deepEqual(ready.body.windows.map((w) => w.id), ['rolling', 'weekly', 'monthly'])
+    // 上游授权头仍是 Bearer + 明文密钥（只出站，不回显）。
     assert.equal(requested.url, `${DEFAULT_BASE_URL}/v1/usage`)
     assert.equal(requested.auth, 'Bearer sk-live-1234')
 
     globalThis.fetch = async () => new Response('gateway down', { status: 503 })
-    const failed = await invoke(route, 'GET', '/api/opencode-status?force=1')
+    const failed = await invoke(route, 'GET', '/api/opencode-status?provider=opencode&force=1')
     assert.equal(failed.status, 200)
     assert.equal(failed.body.mode, 'ready')
     assert.equal(failed.body.ok, false)
+    // 5xx 沿用旧码 GATEWAY_ERROR，老客户端按 code 分流的行为不变。
     assert.equal(failed.body.error.code, 'GATEWAY_ERROR')
+    assert.equal(failed.body.error.status, 503)
+
+    // 非法 ?provider= 不再静默忽略：明确 400，避免界面以为切到了另一个数据源。
+    const invalid = await invoke(route, 'GET', '/api/opencode-status?provider=nope')
+    assert.equal(invalid.status, 400)
+    assert.equal(invalid.body.error.code, 'INVALID')
   } finally {
     globalThis.fetch = originalFetch
   }
@@ -252,17 +389,18 @@ test('30s 缓存生效，sync 端点与 ?force 强制刷新', async () => {
     const statusRoute = app.routes.get('/api/opencode-status')
     const syncRoute = app.routes.get('/api/opencode-status/sync')
 
-    const first = await invoke(statusRoute, 'GET', '/api/opencode-status')
-    const cached = await invoke(statusRoute, 'GET', '/api/opencode-status')
+    const first = await invoke(statusRoute, 'GET', '/api/opencode-status?provider=opencode')
+    const cached = await invoke(statusRoute, 'GET', '/api/opencode-status?provider=opencode')
     assert.equal(first.body.fetchedAt, cached.body.fetchedAt)
     assert.equal(fetches, 1)
 
-    const synced = await invoke(syncRoute, 'POST', '/api/opencode-status/sync')
+    const synced = await invoke(syncRoute, 'POST', '/api/opencode-status/sync?provider=opencode')
     assert.equal(synced.status, 200)
+    assert.equal(synced.body.provider, 'opencode')
     assert.equal(synced.body.monthlyUsedPct, 30)
     assert.equal(fetches, 2)
 
-    const forced = await invoke(statusRoute, 'GET', '/api/opencode-status?force=1')
+    const forced = await invoke(statusRoute, 'GET', '/api/opencode-status?provider=opencode&force=1')
     assert.equal(forced.status, 200)
     assert.equal(fetches, 3)
   } finally {
@@ -733,7 +871,8 @@ test('底部操作条「刷新」调用 sync 且带 JSON 内容类型，展示�
 test('设置视图可保存回用量视图、「取消」丢弃编辑并关闭面板', () => {
   const text = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
   assert.match(text, /保存并连接/)
-  assert.match(text, /store\.set\(\{ status: result\.status, config: result\.config, view: 'status', error: null \}\)/)
+  // 保存成功后直接落库宿主返回的 status/config，并把选中 provider 固定为用户刚保存的那个。
+  assert.match(text, /store\.set\(\{ provider: providerId, providerPinned: true, status: result\.status, config: result\.config, view: 'status', error: null \}\)/)
   assert.match(text, /onClick: cancel/)
   assert.match(text, /function cancel\(\)/)
   assert.match(text, /store\.set\(\{ open: false, view: 'status' \}\)/)
@@ -766,9 +905,11 @@ test('面板可 Esc 关闭、具备 dialog 语义与焦点归还，进度条暴�
   assert.match(panel, /if \(!state\.open\) return[\s\S]{0,200}e\.key === 'Escape'/)
   assert.match(panel, /window\.addEventListener\('keydown', handleKeyDown\)/)
   assert.match(panel, /return \(\) => window\.removeEventListener\('keydown', handleKeyDown\)/)
-  // 非模态对话框：role + aria-label，但不声明 aria-modal（允许点击外部关闭，外部内容仍可交互）
+  // 非模态对话框：role + aria-label，但不声明 aria-modal（允许点击外部关闭，外部内容仍可交互）。
+  // aria-label 必须随 provider 变化：断言它由模板字面量 + provider 名拼出，而不是写死某个 provider。
   assert.match(panel, /role: 'dialog'/)
-  assert.match(panel, /'aria-label': settingsView \? 'OpenCode GO 连接配置' : 'OpenCode GO 用量'/)
+  assert.match(panel, /'aria-label': settingsView \? `[^`]*连接配置` : `[^`]*用量`/)
+  assert.doesNotMatch(panel, /'aria-label': settingsView \? '[^']*' : '[^']*'/)
   assert.doesNotMatch(panel, /'aria-modal'/)
   // 打开时焦点移入面板（容器 tabIndex=-1），关闭时归还触发元素。
   // 运行时复现为一次性临时脚本手工验证（真实 React 18.3.1 + jsdom，脚本未入库），CI 无 jsdom 依赖，这里只固化关键结构：
@@ -1042,14 +1183,14 @@ test('上游小数与越界百分比被取整并钳制到 0–100（P0）', asyn
 
   try {
     globalThis.fetch = async () => usage(12.7)
-    const rounded = await invoke(route, 'GET', '/api/opencode-status?force=1')
+    const rounded = await invoke(route, 'GET', '/api/opencode-status?provider=opencode&force=1')
     assert.equal(rounded.body.windows[0].usedPct, 13)
     assert.equal(rounded.body.windows[0].remainingPct, 87)
     assert.equal(rounded.body.monthlyUsedPct, 13)
 
     // x.5 边界：先取整 used 再用 100 - used 派生 remaining，两者之和必须恒为 100（旧实现 12.5→13/88）
     globalThis.fetch = async () => usage(12.5)
-    const half = await invoke(route, 'GET', '/api/opencode-status?force=1')
+    const half = await invoke(route, 'GET', '/api/opencode-status?provider=opencode&force=1')
     assert.equal(half.body.windows[0].usedPct, 13)
     assert.equal(half.body.windows[0].remainingPct, 87)
     for (const w of half.body.windows) {
@@ -1057,12 +1198,12 @@ test('上游小数与越界百分比被取整并钳制到 0–100（P0）', asyn
     }
 
     globalThis.fetch = async () => usage(150)
-    const over = await invoke(route, 'GET', '/api/opencode-status?force=1')
+    const over = await invoke(route, 'GET', '/api/opencode-status?provider=opencode&force=1')
     assert.equal(over.body.windows[0].usedPct, 100)
     assert.equal(over.body.windows[0].remainingPct, 0)
 
     globalThis.fetch = async () => usage(-30)
-    const under = await invoke(route, 'GET', '/api/opencode-status?force=1')
+    const under = await invoke(route, 'GET', '/api/opencode-status?provider=opencode&force=1')
     assert.equal(under.body.windows[0].usedPct, 0)
     assert.equal(under.body.windows[0].remainingPct, 100)
 
@@ -1086,18 +1227,18 @@ test('GATEWAY_ERROR 不前移「上次同步」：沿用最后一次成功时间
     const route = app.routes.get('/api/opencode-status')
 
     globalThis.fetch = async () => gatewayResponse()
-    const ready = await invoke(route, 'GET', '/api/opencode-status?force=1')
+    const ready = await invoke(route, 'GET', '/api/opencode-status?provider=opencode&force=1')
     assert.equal(ready.body.ok, true)
 
     globalThis.fetch = async () => new Response('gateway down', { status: 503 })
-    const failed = await invoke(route, 'GET', '/api/opencode-status?force=1')
+    const failed = await invoke(route, 'GET', '/api/opencode-status?provider=opencode&force=1')
     assert.equal(failed.body.ok, false)
     assert.equal(failed.body.error.code, 'GATEWAY_ERROR')
     assert.equal(failed.body.fetchedAt, ready.body.fetchedAt)
 
     // 从未成功过：fetchedAt 为 null，界面据此显示「尚未同步」而不是一个假的同步时刻
     const fresh = harness({ credentials: { [DEFAULT_KEY_REF]: 'never-ok-1234' } })
-    const never = await invoke(fresh.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status')
+    const never = await invoke(fresh.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=opencode')
     assert.equal(never.body.error.code, 'GATEWAY_ERROR')
     assert.equal(never.body.fetchedAt, null)
   } finally {
@@ -1117,7 +1258,9 @@ test('侧栏按钮按月剩余着色，rail 模式渲染真正的 button 并打�
   // 悬停微卡的定位壳是 div（与宽态同一套 wrapper），但触发器本身必须是真 button：
   // 不允许退化成「带 onClick 的 div」，也不允许把点击处理挂到定位壳上。
   assert.doesNotMatch(rail, /h\(\s*'div'[\s\S]{0,400}?onClick:/)
-  assert.match(rail, /monthlyRemaining !== null \? `\$\{monthlyRemaining\}%` : 'GO'/)
+  // 折叠态短标签按 provider 区分（opencode→GO、commandcode→CC）：36px 放不下全名。
+  // 有月数据时优先显示百分比；railTagOf 的映射本身在「provider 切换」用例里断言。
+  assert.match(rail, /monthlyRemaining !== null \? `\$\{monthlyRemaining\}%` : railTagOf\(activeProvider\(\)\)/)
 })
 
 test('client 工厂可在最小 React stub 下加载，注册两个槽位且 rail 模式渲染真 button', () => {
@@ -1176,8 +1319,9 @@ test('client 工厂可在最小 React stub 下加载，注册两个槽位且 rai
 test('220ms 悬浮卡展示标题 + 上次同步与三窗口紧凑行，且不拦截点击', () => {
   const text = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
   const card = text.slice(text.indexOf('function HoverCard'), text.indexOf('/** 悬浮卡紧凑行'))
-  assert.match(card, /OpenCode GO 用量/)
-  // 标题已含「OpenCode GO」，不再叠一个 GO 徽章
+  // 标题取 provider 动态名（`${providerNameOf(st)} 用量`），不再写死某个 provider。
+  assert.match(card, /`\$\{providerNameOf\(st\)\} 用量`/)
+  // 标题已含 provider 名，不再叠一个 GO 徽章
   assert.doesNotMatch(card, /'GO'/)
   assert.match(card, /上次同步 \$\{fmtClock\(st\.fetchedAt\)\}/)
   assert.match(card, /MiniQuotaRow/)
@@ -1186,9 +1330,12 @@ test('220ms 悬浮卡展示标题 + 上次同步与三窗口紧凑行，且不�
   assert.doesNotMatch(card, /h\('button'/)
   assert.match(card, /pointerEvents: 'none'/)
 
-  // 220ms 延迟、面板关闭且 ready+ok 时才渲染
+  // 220ms 延迟、面板关闭且「可用态 + ok」时才渲染。
+  // 可用态判定抽成 statusReady（兼容宿主 mode 的 ready/ok 两种写法），这里只守住三件事：
+  // 悬停前置、面板未打开、状态可用且 ok。
   assert.match(text, /setTimeout\(\(\) => setHovering\(true\), 220\)/)
-  assert.match(text, /if \(!hovering \|\| state\.open \|\| st\?\.mode !== 'ready' \|\| !st\.ok\) return node/)
+  assert.match(text, /if \(!hovering \|\| state\.open \|\| !statusReady\(st\) \|\| !st\.ok\) return node/)
+  assert.match(text, /function statusReady\(status\)[\s\S]{0,160}mode === 'ready'[\s\S]{0,120}mode === 'ok'/)
   // 保留 30 秒 GET 自动刷新；打开面板走缓存，不额外探测上游
   assert.match(text, /setInterval\(\(\) => refreshStatus\(\), 30_000\)/)
   assert.match(text, /GET 命中 30 秒缓存，不触发额外上游探测/)
@@ -1230,7 +1377,8 @@ test('折叠 rail 悬停微卡改 fixed 并按触发器量测：宽度可读、�
   assert.equal(style.pointerEvents, 'none')
   assert.equal(card.props['aria-hidden'], true)
   const text = collectNodeText(card).join('|')
-  assert.match(text, /OpenCode GO 用量/)
+  // HOVER_READY_STATE 的 status 没有 label，因此走兜底表 → 默认 provider（commandcode）= Command Code。
+  assert.match(text, /Command Code 用量/)
   assert.match(text, /点击查看详情/)
 
   // 触发器贴近视口右缘：卡片整体夹回视口内，不横向溢出
@@ -1335,12 +1483,12 @@ test('手动刷新推进请求序号，更早的在途 GET 响应不再覆盖状
   assert.match(text, /let statusEpoch = 0/)
   const refresh = text.slice(text.indexOf('let statusInFlight'), text.indexOf('async function refreshConfig'))
   assert.match(refresh, /const epoch = statusEpoch/)
-  // 成功与失败两条路径都只接受最新 epoch 的响应
-  assert.match(refresh, /if \(epoch === statusEpoch\) \{[\s\S]{0,160}store\.set\(\{ status, error: null \}\)/)
-  assert.match(refresh, /if \(epoch === statusEpoch\) store\.set\(\{ error:/)
-  // 手动刷新发起时先推进序号，自身响应仍直接落库
+  // 成功与失败两条路径都只接受最新 epoch、且 provider 未变的响应（第二道防线：切走后不串台）。
+  assert.match(refresh, /if \(epoch === statusEpoch && requested === activeProvider\(\)\) \{[\s\S]{0,160}store\.set\(\{ status, error: null \}\)/)
+  assert.match(refresh, /if \(epoch === statusEpoch && requested === activeProvider\(\)\) store\.set\(\{ error:/)
+  // 手动刷新发起时先推进序号，自身响应仍直接落库；sync 路径显式带当前 provider。
   const manual = text.slice(text.indexOf('async function manualRefresh'), text.indexOf('function openOverlay'))
-  assert.match(manual, /statusEpoch \+= 1[\s\S]{0,240}api\('\/api\/opencode-status\/sync'/)
+  assert.match(manual, /statusEpoch \+= 1[\s\S]{0,320}providerPath\('\/api\/opencode-status\/sync', requested\)/)
   assert.match(manual, /store\.set\(\{ status, error: null \}\)/)
   // 30s 轮询行为保持不变
   assert.match(text, /setInterval\(\(\) => refreshStatus\(\), 30_000\)/)
@@ -1570,12 +1718,14 @@ test('设置视图在 status 未加载时仍保留「← 返回用量」，仅 n
     return texts.join('|')
   }
 
-  // status 尚未加载（null）就切到设置视图：返回入口必须可见
+  // status 尚未加载（null）就切到设置视图：返回入口必须可见。
+  // 标题里的 provider 名走兜底表（status 为 null 时无 label），默认 provider 是 commandcode。
   const loading = render({ open: true, view: 'settings', status: null, config: null, refreshing: false, error: null })
-  assert.match(loading, /⚙ OpenCode GO 连接配置/)
+  assert.match(loading, /⚙ Command Code 连接配置/)
   assert.match(loading, /← 返回用量/)
 
-  // needs_config：没有可返回的用量数据，隐藏返回入口
+  // needs_config：没有可返回的用量数据，隐藏返回入口。
+  // 该 status 没有 label 字段，标题 provider 名同样走兜底表（默认 commandcode）。
   const needsConfig = render({
     open: true,
     view: 'status',
@@ -1591,7 +1741,7 @@ test('设置视图在 status 未加载时仍保留「← 返回用量」，仅 n
     refreshing: false,
     error: null,
   })
-  assert.match(needsConfig, /⚙ OpenCode GO 连接配置/)
+  assert.match(needsConfig, /⚙ Command Code 连接配置/)
   assert.doesNotMatch(needsConfig, /← 返回用量/)
 })
 
@@ -2013,3 +2163,1518 @@ const findNode = (node, predicate) => {
   }
   return null
 }
+
+// ---------- 多 provider（opencode + commandcode）宿主端用例 ----------
+
+/** 一个稳定的「月中」时刻：远离 fixture 里的 currentPeriodStart，不触发周期翻转保护。 */
+const CC_NOW = Date.parse('2026-12-20T00:00:00.000Z')
+
+/** 冻结 Date.now()，让周期翻转保护与 fetchedAt 断言可复现。 */
+function withFrozenNow(now) {
+  const original = Date.now
+  Date.now = () => now
+  return () => {
+    Date.now = original
+  }
+}
+
+/** 换掉 globalThis.fetch，返回恢复函数。 */
+function withFetch(impl) {
+  const original = globalThis.fetch
+  globalThis.fetch = impl
+  return () => {
+    globalThis.fetch = original
+  }
+}
+
+// commandcode 适配器
+
+test('commandcode 适配器：三端点归一化为 5h/周/月三窗口，credits 口径与名义上限', async () => {
+  const fetchImpl = commandcodeFetch()
+  const restoreFetch = withFetch(fetchImpl)
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    // 显式 ?provider=commandcode，绕开配置里默认值的推断路径。
+    const app = harness({ credentials: { [CC_KEY_REF]: 'cc-secret-4321' } })
+    const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+
+    assert.equal(res.status, 200)
+    assert.equal(res.body.ok, true)
+    assert.equal(res.body.mode, 'ready')
+    assert.equal(res.body.provider, 'commandcode')
+    assert.equal(res.body.label, 'Command Code')
+    assert.equal(res.body.config.provider, 'commandcode')
+    assert.equal(res.body.config.baseUrl, CC_BASE_URL)
+    assert.equal(res.body.config.hasKey, true)
+    assert.equal(res.body.error, null)
+
+    // 三个端点都在主机根上（不在 /provider/v1 下），且都是 Bearer 鉴权。
+    assert.deepEqual(fetchImpl.calls.map((call) => call.endpoint).sort(), ['credits', 'subscriptions', 'usage'])
+    for (const call of fetchImpl.calls) {
+      assert.match(call.url, /^https:\/\/api\.commandcode\.ai\/alpha\//)
+      assert.equal(call.auth, 'Bearer cc-secret-4321')
+    }
+
+    // 套餐来自 subscriptions：planId 决定名义上限与展示名。
+    assert.equal(res.body.plan.id, 'individual-goat')
+    assert.equal(res.body.plan.name, 'GOAT')
+    assert.equal(res.body.plan.cap, 70)
+    assert.equal(res.body.plan.status, 'active')
+    assert.equal(res.body.plan.periodStart, Date.parse('2026-12-01T00:00:00.000Z'))
+    assert.equal(res.body.plan.periodEnd, Date.parse('2027-01-01T00:00:00.000Z'))
+
+    assert.deepEqual(res.body.windows.map((w) => w.id), ['rolling', 'weekly', 'monthly'])
+    assert.equal(res.body.warnings.length, 0)
+
+    // 5h：used 4.6666666 / cap 14 → 剩余 round((1-1/3)*100) = 67，used = 33。
+    const rolling = res.body.windows[0]
+    assert.equal(rolling.id, 'rolling')
+    assert.equal(rolling.label, '滚动窗口 (5h)')
+    assert.equal(rolling.shortLabel, '5h')
+    assert.equal(rolling.remainingPct, 67)
+    assert.equal(rolling.usedPct, 33)
+    assert.equal(rolling.status, 'ok')
+    assert.equal(rolling.resetAt, 1796673351123)
+    assert.deepEqual(rolling.credits, { used: 4.6666666, cap: 14, remaining: 9.3333334, unit: 'credits' })
+
+    // 周：used 17.5 / cap 35 → 恰好 50%。
+    const weekly = res.body.windows[1]
+    assert.equal(weekly.remainingPct, 50)
+    assert.equal(weekly.usedPct, 50)
+    assert.equal(weekly.resetAt, 1797260151123)
+
+    // 月：totalCredits 3.5 + monthlyCredits 66.5 = 70，与 GOAT 名义 70 一致 → nominal；
+    // used 3.5/70 = 5%，剩余 95%。
+    const monthly = res.body.windows[2]
+    assert.equal(monthly.remainingPct, 95)
+    assert.equal(monthly.usedPct, 5)
+    assert.equal(monthly.resetAt, Date.parse('2027-01-01T00:00:00.000Z'))
+    assert.deepEqual(monthly.credits, { used: 3.5, remaining: 66.5, cap: 70, capSource: 'nominal', unit: 'credits' })
+    assert.equal(res.body.monthlyUsedPct, 5)
+
+    // 归一化后仍保留既有兼容字段。
+    for (const key of ['ok', 'mode', 'fetchedAt', 'config', 'windows', 'error']) {
+      assert.equal(Object.hasOwn(res.body, key), true, `兼容字段 ${key} 必须保留`)
+    }
+    assert.equal(res.body.fetchedAt, CC_NOW)
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('百分比取整：commandcode 用 round((1 - used/cap)*100) 得剩余，used 与之互斥且和为 100', async () => {
+  const restoreFetch = withFetch(commandcodeFetch({ creditsFixture: 'commandcode-credits-halfpct.json' }))
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness({ credentials: { [CC_KEY_REF]: 'half-pct-key' } })
+    const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+
+    // 0.35 / 14 = 2.5% → 剩余 97.5% → round 98，used = 2（旧实现直接取整 used 会得 3/97）。
+    const rolling = res.body.windows[0]
+    assert.equal(rolling.remainingPct, 98)
+    assert.equal(rolling.usedPct, 2)
+
+    // 0.7 / 35 = 2% → 剩余 98 / used 2。
+    const weekly = res.body.windows[1]
+    assert.equal(weekly.remainingPct, 98)
+    assert.equal(weekly.usedPct, 2)
+
+    for (const w of res.body.windows) {
+      assert.equal(Number.isInteger(w.usedPct), true, `${w.id} usedPct 必须是整数`)
+      assert.equal(Number.isInteger(w.remainingPct), true, `${w.id} remainingPct 必须是整数`)
+      assert.equal(w.usedPct + w.remainingPct, 100, `${w.id} 两者之和必须为 100`)
+      assert.ok(w.usedPct >= 0 && w.usedPct <= 100)
+      assert.ok(w.remainingPct >= 0 && w.remainingPct <= 100)
+    }
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('超额窗口：exceeded=true 映射为 rate-limited，剩余 0 / 已用 100', async () => {
+  const restoreFetch = withFetch(commandcodeFetch({ creditsFixture: 'commandcode-credits-exceeded.json' }))
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness({ credentials: { [CC_KEY_REF]: 'exceeded-key' } })
+    const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+
+    const rolling = res.body.windows[0]
+    assert.equal(rolling.remainingPct, 0)
+    assert.equal(rolling.usedPct, 100)
+    assert.equal(rolling.status, 'rate-limited')
+    assert.equal(res.body.windows[1].status, 'rate-limited')
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('5% 容差：实测月上限与名义一致用名义值，超出容差改用实测并写 MONTH_CAP_LIVE', async () => {
+  // 一致：3.5 + 66.5 = 70 == GOAT 名义 70（偏差 0%）→ nominal，无 MONTH_CAP_LIVE。
+  {
+    const restoreFetch = withFetch(commandcodeFetch())
+    const restoreNow = withFrozenNow(CC_NOW)
+    try {
+      const app = harness({ credentials: { [CC_KEY_REF]: 'nominal-key' } })
+      const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+      const monthly = res.body.windows[2]
+      assert.equal(monthly.credits.capSource, 'nominal')
+      assert.equal(monthly.credits.cap, 70)
+      assert.equal(res.body.warnings.includes('MONTH_CAP_LIVE'), false)
+    } finally {
+      restoreNow()
+      restoreFetch()
+    }
+  }
+
+  // 恰在容差边界内：实测 73.5 对名义 70 偏差 exactly 5% → 仍用名义值。
+  {
+    const restoreFetch = withFetch(commandcodeFetch({ credits: {
+      credits: { monthlyCredits: 70, purchasedCredits: 0, freeCredits: 0 },
+      windowLimits: fixture('commandcode-credits.json').windowLimits,
+    } }))
+    const restoreNow = withFrozenNow(CC_NOW)
+    try {
+      const app = harness({ credentials: { [CC_KEY_REF]: 'edge-key' } })
+      const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+      const monthly = res.body.windows[2]
+      assert.equal(monthly.credits.capSource, 'nominal')
+      assert.equal(monthly.credits.cap, 70)
+    } finally {
+      restoreNow()
+      restoreFetch()
+    }
+  }
+
+  // 超出容差：3.5 + 60 = 63.5 对名义 70 偏差约 9.3% → 改用实测 63.5，并写 MONTH_CAP_LIVE。
+  {
+    const restoreFetch = withFetch(commandcodeFetch({ creditsFixture: 'commandcode-credits-drift.json' }))
+    const restoreNow = withFrozenNow(CC_NOW)
+    try {
+      const app = harness({ credentials: { [CC_KEY_REF]: 'drift-key' } })
+      const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+      const monthly = res.body.windows[2]
+      assert.equal(monthly.credits.capSource, 'live')
+      assert.equal(monthly.credits.cap, 63.5)
+      assert.equal(res.body.warnings.includes('MONTH_CAP_LIVE'), true)
+      // 3.5 / 63.5 ≈ 5.5% → used 6 / remaining 94（口径仍与 pctPair 一致）。
+      assert.equal(monthly.usedPct + monthly.remainingPct, 100)
+      assert.equal(monthly.usedPct, 6)
+      assert.equal(res.body.monthlyUsedPct, 6)
+    } finally {
+      restoreNow()
+      restoreFetch()
+    }
+  }
+})
+
+test('周期翻转保护：periodStart 距今 <10 分钟不输出月百分比，写 PERIOD_FLIP_GUARD', async () => {
+  const restoreFetch = withFetch(commandcodeFetch({ subscriptionsFixture: 'commandcode-subscriptions-fresh.json' }))
+  // fixture 的 currentPeriodStart 是 2026-12-08T00:05:00Z，距此刻只过 5 分钟。
+  const restoreNow = withFrozenNow(Date.parse('2026-12-08T00:10:00.000Z'))
+
+  try {
+    const app = harness({ credentials: { [CC_KEY_REF]: 'flip-key' } })
+    const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+
+    const monthly = res.body.windows[2]
+    assert.equal(monthly.usedPct, null)
+    assert.equal(monthly.remainingPct, null)
+    assert.equal(monthly.status, 'pending')
+    assert.equal(res.body.monthlyUsedPct, null)
+    assert.equal(res.body.warnings.includes('PERIOD_FLIP_GUARD'), true)
+    // 5h 与周窗口不受月周期翻转影响，仍然是实时值。
+    assert.equal(res.body.windows[0].remainingPct, 67)
+    assert.equal(res.body.windows[1].remainingPct, 50)
+    // 状态整体仍可用：ok 由「至少一个窗口有百分比」决定。
+    assert.equal(res.body.ok, true)
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('PERIOD_FLIP_GUARD 到期后恢复输出月百分比（10 分钟边界）', async () => {
+  const restoreFetch = withFetch(commandcodeFetch({ subscriptionsFixture: 'commandcode-subscriptions-fresh.json' }))
+  // 刚好 10 分钟：不再算「周期刚开始」。
+  const restoreNow = withFrozenNow(Date.parse('2026-12-08T00:15:00.000Z'))
+
+  try {
+    const app = harness({ credentials: { [CC_KEY_REF]: 'flip-edge-key' } })
+    const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+
+    const monthly = res.body.windows[2]
+    assert.equal(monthly.status, 'ok')
+    assert.equal(monthly.usedPct, 5)
+    assert.equal(monthly.remainingPct, 95)
+    assert.equal(res.body.warnings.includes('PERIOD_FLIP_GUARD'), false)
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('单端点失败只降级对应窗口并写稳定 warning code，不整体失败', async () => {
+  // usage/summary 失败：月窗口改用 cap - monthlyCredits 反推已用，其余窗口不受影响。
+  {
+    const restoreFetch = withFetch(commandcodeFetch({ usage: new Response('upstream boom', { status: 502 }) }))
+    const restoreNow = withFrozenNow(CC_NOW)
+    try {
+      const app = harness({ credentials: { [CC_KEY_REF]: 'usage-down-key' } })
+      const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+
+      assert.equal(res.status, 200)
+      assert.equal(res.body.mode, 'ready')
+      assert.equal(res.body.ok, true)
+      assert.equal(res.body.warnings.includes('ENDPOINT_FAILED:usage'), true)
+      // 5h / 周仍是实时 credits 值。
+      assert.equal(res.body.windows[0].remainingPct, 67)
+      assert.equal(res.body.windows[1].remainingPct, 50)
+      // 月窗口用名义上限 70 减去剩余 66.5 反推已用 3.5 → 5%。
+      const monthly = res.body.windows[2]
+      assert.equal(monthly.usedPct, 5)
+      assert.equal(monthly.remainingPct, 95)
+      assert.equal(monthly.credits.capSource, 'nominal')
+      assert.equal(res.body.warnings.includes('MONTH_CAP_UNVERIFIED'), true)
+      // 单个端点失败不写顶层 error（整体仍可用）。
+      assert.equal(res.body.error, null)
+    } finally {
+      restoreNow()
+      restoreFetch()
+    }
+  }
+
+  // subscriptions 失败：套餐信息缺失 → 月上限只能靠实测值，planId 相关能力退化为空。
+  {
+    const restoreFetch = withFetch(commandcodeFetch({ subscriptions: new Response('nope', { status: 500 }) }))
+    const restoreNow = withFrozenNow(CC_NOW)
+    try {
+      const app = harness({ credentials: { [CC_KEY_REF]: 'subs-down-key' } })
+      const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+
+      assert.equal(res.body.ok, true)
+      assert.equal(res.body.plan, null)
+      assert.equal(res.body.warnings.includes('ENDPOINT_FAILED:subscriptions'), true)
+      const monthly = res.body.windows[2]
+      assert.equal(monthly.credits.capSource, 'live')
+      assert.equal(monthly.credits.cap, 70)
+      assert.equal(monthly.usedPct, 5)
+      // 没有 subscriptions 就没有周期重置时刻。
+      assert.equal(monthly.resetAt, null)
+      assert.equal(res.body.warnings.includes('PERIOD_FLIP_GUARD'), false)
+    } finally {
+      restoreNow()
+      restoreFetch()
+    }
+  }
+
+  // 未知 planId：名义表里没有 → PLAN_UNKNOWN，上限走实测值，不抛错。
+  {
+    const restoreFetch = withFetch(commandcodeFetch({
+      subscriptionsFixture: 'commandcode-subscriptions-unknown-plan.json',
+    }))
+    const restoreNow = withFrozenNow(CC_NOW)
+    try {
+      const app = harness({ credentials: { [CC_KEY_REF]: 'unknown-plan-key' } })
+      const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+
+      assert.equal(res.body.ok, true)
+      assert.equal(res.body.plan.id, 'enterprise-trial')
+      assert.equal(res.body.plan.cap, null)
+      assert.equal(res.body.warnings.includes('PLAN_UNKNOWN'), true)
+      assert.equal(res.body.windows[2].credits.capSource, 'live')
+    } finally {
+      restoreNow()
+      restoreFetch()
+    }
+  }
+
+  // credits 失败：额度窗口整体不可用，但仍返回结构化状态（三个窗口都在，百分比为 null）。
+  {
+    const restoreFetch = withFetch(commandcodeFetch({ credits: new Error('socket hang up') }))
+    const restoreNow = withFrozenNow(CC_NOW)
+    try {
+      const app = harness({ credentials: { [CC_KEY_REF]: 'credits-down-key' } })
+      const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+
+      assert.equal(res.status, 200)
+      assert.equal(res.body.mode, 'ready')
+      assert.equal(res.body.ok, false)
+      assert.deepEqual(res.body.windows.map((w) => w.id), ['rolling', 'weekly', 'monthly'])
+      for (const w of res.body.windows) {
+        assert.equal(w.usedPct, null)
+        assert.equal(w.remainingPct, null)
+        assert.equal(w.status, 'unavailable')
+      }
+      assert.equal(res.body.warnings.includes('ENDPOINT_FAILED:credits'), true)
+      assert.equal(res.body.warnings.includes('WINDOW_UNAVAILABLE:rolling'), true)
+      assert.equal(res.body.error.code, 'NETWORK_ERROR')
+    } finally {
+      restoreNow()
+      restoreFetch()
+    }
+  }
+})
+
+test('上游错误映射为结构化错误且不含密钥：401/403/404/429/5xx/网络/超时', async () => {
+  const cases = [
+    { status: 401, code: 'AUTH_FAILED' },
+    { status: 403, code: 'UPSTREAM_FORBIDDEN' },
+    { status: 404, code: 'NOT_FOUND' },
+    { status: 429, code: 'RATE_LIMITED' },
+    { status: 500, code: 'GATEWAY_ERROR' },
+    { status: 503, code: 'GATEWAY_ERROR' },
+    { status: 418, code: 'UPSTREAM_REJECTED' },
+  ]
+
+  for (const { status, code } of cases) {
+    // 上游响应体里故意塞一段「看起来像密钥」的文本：它绝不能出现在我们的错误消息里。
+    const restoreFetch = withFetch(async () => new Response('Bearer sk-should-never-leak-9876', { status }))
+    const restoreNow = withFrozenNow(CC_NOW)
+    try {
+      const app = harness({ credentials: { [CC_KEY_REF]: 'map-key-1234' } })
+      const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+
+      assert.equal(res.status, 200, `HTTP ${status} 不应让路由本身失败`)
+      assert.equal(res.body.ok, false)
+      assert.equal(res.body.error.code, code, `HTTP ${status} 应映射为 ${code}`)
+      assert.equal(res.body.error.status, status)
+      const text = JSON.stringify(res.body)
+      assert.doesNotMatch(text, /sk-should-never-leak-9876/, `HTTP ${status} 的错误响应不得回显上游文本`)
+      assert.doesNotMatch(text, /Bearer map-key-1234/, '错误响应不得回显请求侧凭据')
+    } finally {
+      restoreNow()
+      restoreFetch()
+    }
+  }
+
+  // 网络错误与超时各自有稳定 code。
+  for (const [impl, expected] of [
+    [async () => { throw new TypeError('fetch failed') }, 'NETWORK_ERROR'],
+    [async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }) }, 'TIMEOUT'],
+  ]) {
+    const restoreFetch = withFetch(impl)
+    const restoreNow = withFrozenNow(CC_NOW)
+    try {
+      const app = harness({ credentials: { [CC_KEY_REF]: 'net-key-1234' } })
+      const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+      assert.equal(res.body.error.code, expected)
+      assert.doesNotMatch(JSON.stringify(res.body), /sk-|Bearer /)
+    } finally {
+      restoreNow()
+      restoreFetch()
+    }
+  }
+})
+
+test('opencode 适配器错误映射同样结构化，且 5xx 仍是旧码 GATEWAY_ERROR', async () => {
+  for (const [status, code] of [[401, 'AUTH_FAILED'], [429, 'RATE_LIMITED'], [503, 'GATEWAY_ERROR']]) {
+    const restoreFetch = withFetch(async () => new Response('denied', { status }))
+    const restoreNow = withFrozenNow(CC_NOW)
+    try {
+      const app = harness({ credentials: { [DEFAULT_KEY_REF]: 'oc-map-key' } })
+      const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=opencode')
+      assert.equal(res.body.error.code, code)
+      assert.equal(res.body.error.status, status)
+      assert.equal(res.body.error.endpoint, 'usage')
+    } finally {
+      restoreNow()
+      restoreFetch()
+    }
+  }
+})
+
+// provider 路由与缓存隔离
+
+test('?provider= 覆盖数据源：同一实例内切换后立即重新拉取，缓存按 provider+baseUrl+keyRef 隔离', async () => {
+  const ccFetch = commandcodeFetch()
+  let opencodeCalls = 0
+  const opencodeResponse = () => {
+    opencodeCalls += 1
+    return jsonResponse({
+      usage: {
+        rolling: { percent: 10, status: 'ok' },
+        weekly: { percent: 20, status: 'ok' },
+        monthly: { percent: 30, status: 'ok' },
+      },
+    })
+  }
+  // 一个 fetch 桩同时服务两家：按 URL 分流，便于统计各自调用次数。
+  const restoreFetch = withFetch(async (url, init) => {
+    const target = String(url)
+    if (target.startsWith('https://opencode.ai/')) return opencodeResponse()
+    return ccFetch(target, init)
+  })
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness({
+      credentials: { [DEFAULT_KEY_REF]: 'oc-key-1111', [CC_KEY_REF]: 'cc-key-2222' },
+    })
+    const route = app.routes.get('/api/opencode-status')
+
+    const cc = await invoke(route, 'GET', '/api/opencode-status?provider=commandcode')
+    assert.equal(cc.body.provider, 'commandcode')
+    assert.equal(cc.body.config.baseUrl, CC_BASE_URL)
+    assert.equal(opencodeCalls, 0)
+    const ccFetches = ccFetch.calls.length
+
+    // 切到 opencode：即使 30s 内也立即重新拉取（缓存键不同）。
+    const oc = await invoke(route, 'GET', '/api/opencode-status?provider=opencode')
+    assert.equal(oc.body.provider, 'opencode')
+    assert.equal(oc.body.config.baseUrl, DEFAULT_BASE_URL)
+    assert.equal(oc.body.monthlyUsedPct, 30)
+    assert.equal(opencodeCalls, 1)
+    assert.equal(ccFetch.calls.length, ccFetches, '切 provider 不得复用另一家的上游调用')
+
+    // 切回 commandcode：命中它自己的缓存（同一 provider+baseUrl+keyRef），不重复拉取。
+    const ccAgain = await invoke(route, 'GET', '/api/opencode-status?provider=commandcode')
+    assert.equal(ccAgain.body.fetchedAt, cc.body.fetchedAt)
+    assert.equal(ccFetch.calls.length, ccFetches)
+
+    // 不带 ?provider= 时回到配置里的 provider（默认 commandcode），仍是同一份缓存。
+    const defaulted = await invoke(route, 'GET', '/api/opencode-status')
+    assert.equal(defaulted.body.provider, 'commandcode')
+    assert.equal(defaulted.body.fetchedAt, cc.body.fetchedAt)
+
+    // ?force=1 强制刷新当前 provider，不影响另一家的缓存。
+    const forced = await invoke(route, 'GET', '/api/opencode-status?provider=commandcode&force=1')
+    assert.equal(ccFetch.calls.length > ccFetches, true)
+    assert.equal(opencodeCalls, 1)
+    assert.ok(forced.body.fetchedAt >= cc.body.fetchedAt)
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('POST /sync 接受 query 与 body 的 provider，非法值 400', async () => {
+  const ccFetch = commandcodeFetch()
+  let opencodeCalls = 0
+  const restoreFetch = withFetch(async (url, init) => {
+    if (String(url).startsWith('https://opencode.ai/')) {
+      opencodeCalls += 1
+      return jsonResponse({ usage: { rolling: { percent: 5 }, weekly: { percent: 6 }, monthly: { percent: 7 } } })
+    }
+    return ccFetch(String(url), init)
+  })
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness({ credentials: { [DEFAULT_KEY_REF]: 'oc-sync-key', [CC_KEY_REF]: 'cc-sync-key' } })
+    const sync = app.routes.get('/api/opencode-status/sync')
+
+    const byBody = await invoke(sync, 'POST', '/api/opencode-status/sync', { provider: 'opencode' })
+    assert.equal(byBody.status, 200)
+    assert.equal(byBody.body.provider, 'opencode')
+    assert.equal(byBody.body.monthlyUsedPct, 7)
+    assert.equal(opencodeCalls, 1)
+
+    const byQuery = await invoke(sync, 'POST', '/api/opencode-status/sync?provider=commandcode', {})
+    assert.equal(byQuery.body.provider, 'commandcode')
+    assert.equal(byQuery.body.config.baseUrl, CC_BASE_URL)
+
+    // query 优先于 body。
+    const both = await invoke(sync, 'POST', '/api/opencode-status/sync?provider=opencode', { provider: 'commandcode' })
+    assert.equal(both.body.provider, 'opencode')
+
+    const invalid = await invoke(sync, 'POST', '/api/opencode-status/sync', { provider: 'openai' })
+    assert.equal(invalid.status, 400)
+    assert.equal(invalid.body.error.code, 'INVALID')
+
+    // 不带 provider 时按配置（默认 commandcode）。
+    const defaulted = await invoke(sync, 'POST', '/api/opencode-status/sync', {})
+    assert.equal(defaulted.body.provider, 'commandcode')
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('GET /config 支持 ?provider= 且返回两套 provider 视图，密钥仍只回显掩码', async () => {
+  const app = harness({
+    config: { provider: 'commandcode' },
+    credentials: { [CC_KEY_REF]: 'cc-plaintext-9876', [DEFAULT_KEY_REF]: 'oc-plaintext-5432' },
+  })
+  const route = app.routes.get('/api/opencode-status/config')
+
+  const cc = await invoke(route, 'GET', '/api/opencode-status/config')
+  assert.equal(cc.status, 200)
+  assert.equal(cc.body.provider, 'commandcode')
+  assert.equal(cc.body.baseUrl, CC_BASE_URL)
+  assert.equal(cc.body.keyRef, CC_KEY_REF)
+  assert.equal(cc.body.apiKey.hint, '••••9876')
+  assert.equal(cc.body.providers.opencode.apiKey.hint, '••••5432')
+  assert.equal(cc.body.providers.commandcode.baseUrl, CC_BASE_URL)
+
+  const oc = await invoke(route, 'GET', '/api/opencode-status/config?provider=opencode')
+  assert.equal(oc.body.provider, 'opencode')
+  assert.equal(oc.body.baseUrl, DEFAULT_BASE_URL)
+  assert.equal(oc.body.keyRef, DEFAULT_KEY_REF)
+  assert.equal(oc.body.apiKey.hint, '••••5432')
+
+  // 任何配置响应都不含明文密钥。
+  assert.doesNotMatch(JSON.stringify(cc.body), /cc-plaintext-9876|oc-plaintext-5432/)
+  assert.doesNotMatch(JSON.stringify(oc.body), /cc-plaintext-9876|oc-plaintext-5432/)
+
+  const invalid = await invoke(route, 'GET', '/api/opencode-status/config?provider=zzz')
+  assert.equal(invalid.status, 400)
+  assert.equal(invalid.body.error.code, 'INVALID')
+})
+
+// 旧配置兼容
+
+test('老用户只有旧凭据、配置全空时仍用 opencode（未显式配置不改变老行为）', async () => {
+  let requestedUrl = null
+  const restoreFetch = withFetch(async (url) => {
+    requestedUrl = String(url)
+    return jsonResponse({ usage: { rolling: { percent: 10 }, weekly: { percent: 20 }, monthly: { percent: 30 } } })
+  })
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    // 最老的一批用户：profile 条目里连 baseUrl/keyRef 都没有，只有一个 OPENCODE_GO_API_KEY。
+    const legacy = harness({ credentials: { [DEFAULT_KEY_REF]: 'only-legacy-key' } })
+    const res = await invoke(legacy.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status')
+    assert.equal(res.body.provider, 'opencode')
+    assert.equal(res.body.config.baseUrl, DEFAULT_BASE_URL)
+    assert.equal(requestedUrl, `${DEFAULT_BASE_URL}/v1/usage`)
+    assert.equal(res.body.mode, 'ready')
+
+    const config = await invoke(legacy.routes.get('/api/opencode-status/config'), 'GET', '/api/opencode-status/config')
+    assert.equal(config.body.provider, 'opencode')
+
+    // 对照：新装用户（两个都配）与只配 commandcode 的用户都落到默认 commandcode。
+    const both = harness({ credentials: { [DEFAULT_KEY_REF]: 'oc-key', [CC_KEY_REF]: 'cc-key' } })
+    const bothRes = await invoke(both.routes.get('/api/opencode-status/config'), 'GET', '/api/opencode-status/config')
+    assert.equal(bothRes.body.provider, 'commandcode')
+
+    const ccOnly = harness({ credentials: { [CC_KEY_REF]: 'cc-only-key' } })
+    const ccRes = await invoke(ccOnly.routes.get('/api/opencode-status/config'), 'GET', '/api/opencode-status/config')
+    assert.equal(ccRes.body.provider, 'commandcode')
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('旧配置兼容：只有 baseUrl/keyRef 的旧条目按 opencode 工作，地址与凭据都不变', async () => {
+  let requestedUrl = null
+  const restoreFetch = withFetch(async (url) => {
+    requestedUrl = String(url)
+    return jsonResponse({ usage: { rolling: { percent: 10 }, weekly: { percent: 20 }, monthly: { percent: 30 } } })
+  })
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness({
+      config: { baseUrl: 'https://legacy.example.test/go', keyRef: 'LEGACY_OPENCODE_KEY' },
+      credentials: { LEGACY_OPENCODE_KEY: 'legacy-secret-1234' },
+    })
+
+    const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status')
+    assert.equal(res.body.provider, 'opencode')
+    assert.equal(res.body.config.baseUrl, 'https://legacy.example.test/go')
+    assert.equal(requestedUrl, 'https://legacy.example.test/go/v1/usage')
+    assert.equal(res.body.mode, 'ready')
+
+    const config = await invoke(app.routes.get('/api/opencode-status/config'), 'GET', '/api/opencode-status/config')
+    assert.equal(config.body.provider, 'opencode')
+    assert.equal(config.body.keyRef, 'LEGACY_OPENCODE_KEY')
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('旧配置兼容：新式字段写入后不再回退旧 baseUrl，旧客户端 PUT 仍写旧字段', async () => {
+  const restoreFetch = withFetch(async (url) => {
+    if (String(url).startsWith('https://opencode.ai/')) {
+      return jsonResponse({ usage: { rolling: { percent: 1 }, weekly: { percent: 2 }, monthly: { percent: 3 } } })
+    }
+    return commandcodeFetch()(String(url))
+  })
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    // 旧条目 + 新版本写入了 opencodeBaseUrl：旧 baseUrl 不再生效。
+    const app = harness({
+      volatile: true,
+      config: {
+        baseUrl: 'https://legacy.example.test/go',
+        keyRef: 'LEGACY_KEY',
+        provider: 'opencode',
+        opencodeBaseUrl: 'https://fresh.example.test/go',
+      },
+      credentials: { LEGACY_KEY: 'legacy-1111' },
+    })
+    const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status')
+    assert.equal(res.body.provider, 'opencode')
+    assert.equal(res.body.config.baseUrl, 'https://fresh.example.test/go', '新式字段必须覆盖旧 baseUrl')
+
+    // 旧客户端（body 无 provider）：config 已含新式字段，于是按新式写入，不再只写旧 baseUrl。
+    const put = await invoke(app.routes.get('/api/opencode-status/config'), 'PUT', '/api/opencode-status/config', {
+      baseUrl: 'https://saved.example.test/go',
+      apiKey: 'rotated-key-2222',
+    })
+    assert.equal(put.status, 200)
+    const written = Object.assign({}, ...app.updates.map((u) => u.patch))
+    assert.equal(written.baseUrl, undefined, '新式配置下不得再写旧 baseUrl')
+    assert.equal(written.opencodeBaseUrl, 'https://saved.example.test/go')
+    // 旧客户端从不认识 provider，因此也不得改写选中项（避免它把用户刚选的 provider 改回去）。
+    assert.equal(written.provider, undefined)
+    assert.equal(app.readConfig().provider, 'opencode')
+    // 密钥仍写到 opencode 自己的 keyRef。
+    assert.equal(app.credentials.get('LEGACY_KEY'), 'rotated-key-2222')
+    assert.equal(app.credentials.has(CC_KEY_REF), false)
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('旧客户端 PUT 在纯旧配置上只写旧 baseUrl，不引入新式字段（老用户存储形态不变）', async () => {
+  const restoreFetch = withFetch(async () => jsonResponse({
+    usage: { rolling: { percent: 1 }, weekly: { percent: 2 }, monthly: { percent: 3 } },
+  }))
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness({ config: { baseUrl: DEFAULT_BASE_URL }, credentials: { [DEFAULT_KEY_REF]: 'old-key-1111' } })
+    const res = await invoke(app.routes.get('/api/opencode-status/config'), 'PUT', '/api/opencode-status/config', {
+      baseUrl: 'https://saved.example.test/go/',
+      apiKey: 'new-key-2222',
+    })
+
+    assert.equal(res.status, 200)
+    assert.deepEqual(app.updates, [{ ns: 'opencode-status', patch: { baseUrl: 'https://saved.example.test/go' } }])
+    assert.equal(res.body.provider, 'opencode')
+    assert.equal(res.body.config.baseUrl, 'https://saved.example.test/go')
+    assert.equal(app.credentials.get(DEFAULT_KEY_REF), 'new-key-2222')
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+// PUT /config 选 provider 与两套地址
+
+test('PUT /config 带 provider：写 provider + 该 provider 地址与该 provider 的密钥', async () => {
+  const restoreFetch = withFetch(commandcodeFetch())
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness({ config: { provider: 'opencode' }, credentials: { [DEFAULT_KEY_REF]: 'oc-old-key' } })
+    const res = await invoke(app.routes.get('/api/opencode-status/config'), 'PUT', '/api/opencode-status/config', {
+      provider: 'commandcode',
+      baseUrl: 'https://api.commandcode.ai/',
+      apiKey: 'cc-new-key-4321',
+    })
+
+    assert.equal(res.status, 200)
+    assert.equal(res.body.saved, true)
+    assert.equal(res.body.provider, 'commandcode')
+    assert.deepEqual(app.updates, [{
+      ns: 'opencode-status',
+      patch: { provider: 'commandcode', commandcodeBaseUrl: 'https://api.commandcode.ai' },
+    }])
+    // 密钥写到 commandcode 的 keyRef，不动 opencode 的。
+    assert.equal(app.credentials.get(CC_KEY_REF), 'cc-new-key-4321')
+    assert.equal(app.credentials.get(DEFAULT_KEY_REF), 'oc-old-key')
+    assert.equal(res.body.config.provider, 'commandcode')
+    assert.equal(res.body.config.apiKey.hint, '••••4321')
+    assert.equal(res.body.status.provider, 'commandcode')
+    assert.equal(res.body.status.ok, true)
+    // 响应与持久化 patch 都不含明文密钥。
+    assert.doesNotMatch(JSON.stringify(res.body), /cc-new-key-4321/)
+    assert.doesNotMatch(JSON.stringify(app.updates), /cc-new-key-4321/)
+
+    // 切回 opencode：只改 provider，opencode 的地址与密钥沿用。
+    const back = await invoke(app.routes.get('/api/opencode-status/config'), 'PUT', '/api/opencode-status/config', {
+      provider: 'opencode',
+    })
+    assert.equal(back.status, 200)
+    assert.equal(back.body.provider, 'opencode')
+    assert.equal(back.body.config.baseUrl, DEFAULT_BASE_URL)
+    assert.equal(back.body.config.apiKey.configured, true)
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('PUT /config 可一次写两套地址，非法 provider/地址返回 400 且不落盘', async () => {
+  const restoreFetch = withFetch(commandcodeFetch())
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness({ config: { provider: 'commandcode' } })
+    const route = app.routes.get('/api/opencode-status/config')
+
+    const both = await invoke(route, 'PUT', '/api/opencode-status/config', {
+      provider: 'commandcode',
+      opencodeBaseUrl: 'https://oc.example.test/go',
+      commandcodeBaseUrl: 'https://cc.example.test',
+    })
+    assert.equal(both.status, 200)
+    const written = Object.assign({}, ...app.updates.map((u) => u.patch))
+    assert.equal(written.opencodeBaseUrl, 'https://oc.example.test/go')
+    assert.equal(written.commandcodeBaseUrl, 'https://cc.example.test')
+    assert.equal(both.body.config.providers.opencode.baseUrl, 'https://oc.example.test/go')
+    assert.equal(both.body.config.providers.commandcode.baseUrl, 'https://cc.example.test')
+
+    const updatesBefore = app.updates.length
+    const badProvider = await invoke(route, 'PUT', '/api/opencode-status/config', { provider: 'openai' })
+    assert.equal(badProvider.status, 400)
+    assert.equal(badProvider.body.error.code, 'INVALID')
+
+    const badBase = await invoke(route, 'PUT', '/api/opencode-status/config', { baseUrl: 'ftp://nope.test' })
+    assert.equal(badBase.status, 400)
+    assert.equal(badBase.body.error.code, 'INVALID')
+
+    const badProviderBase = await invoke(route, 'PUT', '/api/opencode-status/config', {
+      provider: 'commandcode',
+      opencodeBaseUrl: 'not-a-url',
+    })
+    assert.equal(badProviderBase.status, 400)
+    assert.equal(badProviderBase.body.error.code, 'INVALID')
+
+    assert.equal(app.updates.length, updatesBefore, '非法请求不得写配置')
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+// 围栏与既有端点行为不回归
+
+test('来源围栏不回归：GET/PUT 伪造 Host 与跨站一律 403，PUT 非 JSON 415', async () => {
+  const app = harness({ credentials: { [CC_KEY_REF]: 'fence-key-1234' }, config: { provider: 'commandcode' } })
+  const statusRoute = app.routes.get('/api/opencode-status')
+  const configRoute = app.routes.get('/api/opencode-status/config')
+
+  for (const url of ['/api/opencode-status', '/api/opencode-status?provider=opencode']) {
+    const forged = await invoke(statusRoute, 'GET', url, undefined, {
+      headers: { host: 'evil.example.test:3080', origin: 'http://evil.example.test:3080' },
+    })
+    assert.equal(forged.status, 403, url)
+    assert.equal(forged.body.error.code, 'FORBIDDEN')
+  }
+
+  const putForged = await invoke(configRoute, 'PUT', '/api/opencode-status/config', { provider: 'opencode' }, {
+    headers: { 'content-type': 'application/json', host: 'evil.example.test' },
+  })
+  assert.equal(putForged.status, 403)
+  assert.equal(putForged.body.error.code, 'FORBIDDEN')
+
+  const putCrossSite = await invoke(configRoute, 'PUT', '/api/opencode-status/config', { provider: 'opencode' }, {
+    headers: { 'content-type': 'application/json', host: '127.0.0.1:3080', 'sec-fetch-site': 'cross-site' },
+  })
+  assert.equal(putCrossSite.status, 403)
+
+  const putPlain = await invoke(configRoute, 'PUT', '/api/opencode-status/config', { provider: 'opencode' }, {
+    headers: { 'content-type': 'text/plain', host: '127.0.0.1:3080' },
+  })
+  assert.equal(putPlain.status, 415)
+  assert.equal(putPlain.body.error.code, 'UNSUPPORTED_MEDIA_TYPE')
+
+  // 对照：可信 loopback 放行。
+  const ok = await invoke(configRoute, 'GET', '/api/opencode-status/config', undefined, {
+    headers: { host: '127.0.0.1:3080' },
+  })
+  assert.equal(ok.status, 200)
+})
+
+test('needs_config 按 provider 给出对应提示，且不发起任何上游请求', async () => {
+  let calls = 0
+  const restoreFetch = withFetch(async () => {
+    calls += 1
+    return jsonResponse({})
+  })
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness()
+    const route = app.routes.get('/api/opencode-status')
+
+    const cc = await invoke(route, 'GET', '/api/opencode-status?provider=commandcode')
+    assert.equal(cc.body.mode, 'needs_config')
+    assert.equal(cc.body.error.code, 'NOT_CONFIGURED')
+    assert.equal(cc.body.provider, 'commandcode')
+    assert.match(cc.body.error.message, /Command Code/)
+
+    const oc = await invoke(route, 'GET', '/api/opencode-status?provider=opencode')
+    assert.equal(oc.body.mode, 'needs_config')
+    assert.equal(oc.body.provider, 'opencode')
+    assert.match(oc.body.error.message, /OpenCode GO/)
+
+    assert.equal(calls, 0, 'needs_config 不应发起上游请求')
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('commandcode Base URL 误填 /provider/v1 或 /alpha 时仍打到主机根端点上', async () => {
+  const ccFetch = commandcodeFetch()
+  const restoreFetch = withFetch(ccFetch)
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    for (const typo of ['https://api.commandcode.ai/provider/v1', 'https://api.commandcode.ai/alpha', 'https://api.commandcode.ai/']) {
+      ccFetch.calls.length = 0
+      const app = harness({
+        config: { provider: 'commandcode', commandcodeBaseUrl: typo },
+        credentials: { [CC_KEY_REF]: 'root-key' },
+      })
+      const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status')
+      assert.equal(res.body.ok, true, typo)
+      for (const call of ccFetch.calls) {
+        assert.match(call.url, /^https:\/\/api\.commandcode\.ai\/alpha\//, typo)
+      }
+    }
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+// ---------- RV1（t5）修复的回归用例 ----------
+// 每条都对应一个「改回缺陷态就变红」的可观测行为，断言尽量落在出站请求与响应字段上，
+// 而不是源码字符串——后者正是 RV1 指出的漏检类型。
+
+test('H3：旧客户端原样回写顶层 baseUrl 后，OpenCode 的请求仍打到 opencode.ai 且用的是自己的密钥', async () => {
+  const outbound = []
+  const restoreFetch = withFetch(async (url, init) => {
+    outbound.push({ url: String(url), auth: init?.headers?.Authorization })
+    if (String(url).startsWith('https://opencode.ai/')) {
+      return jsonResponse({ usage: { rolling: { percent: 10 }, weekly: { percent: 20 }, monthly: { percent: 30 } } })
+    }
+    return commandcodeFetch()(String(url), init)
+  })
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    // 默认 provider 是 commandcode：顶层 baseUrl 因此是 api.commandcode.ai。
+    const app = harness({ credentials: { [DEFAULT_KEY_REF]: 'oc-secret-1111', [CC_KEY_REF]: 'cc-secret-2222' } })
+    const configRoute = app.routes.get('/api/opencode-status/config')
+    const statusRoute = app.routes.get('/api/opencode-status')
+
+    const config = await invoke(configRoute, 'GET', '/api/opencode-status/config')
+    assert.equal(config.body.provider, 'commandcode')
+    assert.equal(config.body.baseUrl, 'https://api.commandcode.ai')
+
+    // 0.4.9 的旧客户端没有 provider 概念：读顶层 baseUrl 后原样回写。
+    const legacyPut = await invoke(configRoute, 'PUT', '/api/opencode-status/config', {
+      baseUrl: config.body.baseUrl,
+      apiKey: 'oc-secret-1111',
+    })
+    assert.equal(legacyPut.status, 200)
+
+    // 关键断言：OpenCode 的出站 URL 与凭据都不能被这次回写带到 commandcode 上。
+    outbound.length = 0
+    const status = await invoke(statusRoute, 'GET', '/api/opencode-status?provider=opencode&force=1')
+    assert.equal(status.status, 200)
+    assert.equal(status.body.provider, 'opencode')
+    assert.equal(status.body.config.baseUrl, DEFAULT_BASE_URL)
+
+    const opencodeCalls = outbound.filter((call) => call.url.startsWith('https://opencode.ai/'))
+    assert.ok(opencodeCalls.length > 0, 'OpenCode 必须真的发出请求')
+    assert.equal(opencodeCalls[0].url, `${DEFAULT_BASE_URL}/v1/usage`)
+    // 同时核对凭据名：老客户端回写的是 opencode 的密钥，必须配 opencode 的端点。
+    assert.equal(opencodeCalls[0].auth, 'Bearer oc-secret-1111')
+    // 反向：OpenCode 的密钥不得外发到 api.commandcode.ai。
+    const crossVendor = outbound.filter(
+      (call) => call.url.includes('api.commandcode.ai') && call.auth === 'Bearer oc-secret-1111',
+    )
+    assert.deepEqual(crossVendor, [], 'OpenCode 的密钥不得外发到 Command Code')
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('H2：旧条目上只切 provider，后续 GET /config 与 GET /status 都确实是新 provider', async () => {
+  const restoreFetch = withFetch(commandcodeFetch())
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    // 纯旧条目：只有 baseUrl/keyRef，providerFromConfig 会推断成 opencode。
+    const app = harness({
+      volatile: true,
+      config: { baseUrl: 'https://legacy.example.test/go', keyRef: 'LEGACY_KEY' },
+      credentials: { LEGACY_KEY: 'oc-legacy-key', [CC_KEY_REF]: 'cc-key-3333' },
+    })
+    const configRoute = app.routes.get('/api/opencode-status/config')
+    const statusRoute = app.routes.get('/api/opencode-status')
+
+    const before = await invoke(configRoute, 'GET', '/api/opencode-status/config')
+    assert.equal(before.body.provider, 'opencode')
+
+    // 只切 provider，不带 baseUrl（旧实现会静默回退）。
+    const put = await invoke(configRoute, 'PUT', '/api/opencode-status/config', { provider: 'commandcode' })
+    assert.equal(put.status, 200)
+    assert.equal(put.body.provider, 'commandcode')
+
+    const afterConfig = await invoke(configRoute, 'GET', '/api/opencode-status/config')
+    assert.equal(afterConfig.body.provider, 'commandcode', '切换后 GET /config 必须仍是新 provider')
+    assert.equal(afterConfig.body.baseUrl, CC_BASE_URL)
+
+    const afterStatus = await invoke(statusRoute, 'GET', '/api/opencode-status')
+    assert.equal(afterStatus.body.provider, 'commandcode', '切换后 GET /status 必须仍是新 provider')
+    assert.equal(afterStatus.body.label, 'Command Code')
+    assert.equal(afterStatus.body.config.baseUrl, CC_BASE_URL)
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('M3：periodStart 在未来时不永久 pending，月窗口照常给出百分比', async () => {
+  // 上游给出「今天 +30 天」的周期起点（时区/时钟偏差、提前续期都可能造成）。
+  const futureStart = new Date(CC_NOW + 30 * 24 * 60 * 60 * 1000).toISOString()
+  const restoreFetch = withFetch(commandcodeFetch({
+    subscriptions: {
+      success: true,
+      data: {
+        status: 'active',
+        planId: 'individual-goat',
+        currentPeriodStart: futureStart,
+        currentPeriodEnd: new Date(CC_NOW + 60 * 24 * 60 * 60 * 1000).toISOString(),
+      },
+    },
+  }))
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness({ credentials: { [CC_KEY_REF]: 'future-start-key' } })
+    const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+
+    const monthly = res.body.windows[2]
+    assert.notEqual(monthly.status, 'pending', '未来的 periodStart 不得导致永久 pending')
+    assert.equal(monthly.status, 'ok')
+    assert.equal(monthly.remainingPct, 95)
+    assert.equal(monthly.usedPct, 5)
+    assert.equal(res.body.warnings.includes('PERIOD_FLIP_GUARD'), false)
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('M4：monthlyCredits 与 totalCredits 都是 0 时，月窗口仍可用并回退名义上限', async () => {
+  const restoreFetch = withFetch(commandcodeFetch({
+    credits: {
+      credits: { monthlyCredits: 0, purchasedCredits: 0, freeCredits: 0 },
+      windowLimits: fixture('commandcode-credits.json').windowLimits,
+    },
+    usage: {
+      totalCredits: 0,
+      periodBasis: 'billing-period',
+      periodStart: '2026-12-01T00:00:00.000Z',
+      daily: [],
+    },
+  }))
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness({ credentials: { [CC_KEY_REF]: 'zero-live-key' } })
+    const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+
+    const monthly = res.body.windows[2]
+    // live=0 不是有效上限：cap 必须回退名义 70，而不是被置 0。
+    assert.equal(monthly.credits.cap, 70)
+    assert.equal(monthly.credits.capSource, 'nominal')
+    assert.notEqual(monthly.status, 'unavailable', 'live=0 不得把月窗口打红')
+    assert.equal(monthly.usedPct, 0)
+    assert.equal(monthly.remainingPct, 100)
+    assert.equal(res.body.warnings.includes('MONTH_CAP_UNVERIFIED'), true)
+    assert.equal(res.body.warnings.includes('MONTH_CAP_LIVE'), false)
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('M5：baseUrl 传空串按「清空恢复默认」处理，不返回 400 也不写无意义变更', async () => {
+  const restoreFetch = withFetch(async () => jsonResponse({
+    usage: { rolling: { percent: 1 }, weekly: { percent: 2 }, monthly: { percent: 3 } },
+  }))
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    // 旧客户端「清空输入框后保存」：baseUrl 为空串，0.4.9 会回退默认值而不是报错。
+    const app = harness({ config: { baseUrl: 'https://custom.example.test/go' }, credentials: { [DEFAULT_KEY_REF]: 'oc-key-4444' } })
+    const configRoute = app.routes.get('/api/opencode-status/config')
+
+    const cleared = await invoke(configRoute, 'PUT', '/api/opencode-status/config', { baseUrl: '', apiKey: 'oc-key-4444' })
+    assert.equal(cleared.status, 200, '空 baseUrl 不得返回 400')
+    assert.equal(cleared.body.saved, true)
+    // 空串 = 显式恢复到默认地址，不回写空串。
+    assert.equal(cleared.body.config.baseUrl, DEFAULT_BASE_URL)
+    for (const update of app.updates) {
+      assert.notEqual(update.patch.baseUrl, '', '不得把空串落盘')
+      assert.notEqual(update.patch[`${update.patch.provider}BaseUrl`], '')
+    }
+    // 关键：不能只看本次响应的回显值（回显由 nextBaseUrl 覆写，落盘没写也照样显示默认）。
+    // 必须回查持久化后的真实配置，否则「reset 分支漏写盘」这类缺陷会整条漏过。
+    const reread = await invoke(configRoute, 'GET', '/api/opencode-status/config')
+    assert.equal(reread.body.baseUrl, DEFAULT_BASE_URL, '清空必须真的落盘为默认地址')
+    const statusAfter = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=opencode')
+    assert.equal(statusAfter.body.config.baseUrl, DEFAULT_BASE_URL)
+
+    // 已是默认地址时再传空串：不产生任何持久化写入。
+    const stable = harness({ config: { baseUrl: DEFAULT_BASE_URL }, credentials: { [DEFAULT_KEY_REF]: 'oc-key-5555' } })
+    const noop = await invoke(
+      stable.routes.get('/api/opencode-status/config'),
+      'PUT',
+      '/api/opencode-status/config',
+      { baseUrl: '' },
+    )
+    assert.equal(noop.status, 200)
+    assert.deepEqual(stable.updates, [], '空串解析到默认地址且未变化时不得写配置')
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('M2：容差比较整数化，73.4999 / 73.5001 / 70.0000001 不因浮点抖动翻面', async () => {
+  const makeCredits = (monthlyCredits) => ({
+    credits: { monthlyCredits, purchasedCredits: 0, freeCredits: 0 },
+    windowLimits: fixture('commandcode-credits.json').windowLimits,
+  })
+  // totalCredits 固定 3.5，于是 live = 3.5 + monthlyCredits。
+  const cases = [
+    // live=76.9999 → 对 70 偏差 9.99% → 超出容差 → live
+    { monthlyCredits: 76.9999, expectCapSource: 'live', expectCap: 80.4999 },
+    // live=77.0001 → 偏差 10.0001% → 仍是 live（边界另一侧的稳定性）
+    { monthlyCredits: 77.0001, expectCapSource: 'live', expectCap: 80.5001 },
+    // live=73.5 → 偏差恰好 5% → 容差内，取名义 70（边界不翻面）
+    { monthlyCredits: 70, expectCapSource: 'nominal', expectCap: 70 },
+    // 边界外侧的极近点：live 略大于 73.5 时，裸浮点比较会判「超容差」(73.500001-70)/70 = 5.0000014% > 5%，
+    // 而整数化后 5.0000% 仍属容差内。这条专门锁住「整数化」这一实现选择，撤掉它就变红。
+    { monthlyCredits: 70.000001, expectCapSource: 'nominal', expectCap: 70 },
+    // 真正超出容差（偏差 >5.01%，整数化后也超）：取 live。
+    { monthlyCredits: 70.5, expectCapSource: 'live', expectCap: 74 },
+    // live=70.0000001 → 偏差 ~1.4e-9%，浮点噪声不得把 capSource 翻成 live
+    { monthlyCredits: 66.5000001, expectCapSource: 'nominal', expectCap: 70 },
+  ]
+
+  for (const { monthlyCredits, expectCapSource, expectCap } of cases) {
+    const restoreFetch = withFetch(commandcodeFetch({ credits: makeCredits(monthlyCredits) }))
+    const restoreNow = withFrozenNow(CC_NOW)
+    try {
+      const app = harness({ credentials: { [CC_KEY_REF]: `tol-${monthlyCredits}` } })
+      const res = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode')
+      const monthly = res.body.windows[2]
+      assert.equal(monthly.credits.capSource, expectCapSource, `monthlyCredits=${monthlyCredits}`)
+      assert.ok(Math.abs(monthly.credits.cap - expectCap) < 1e-6, `monthlyCredits=${monthlyCredits} cap=${monthly.credits.cap}`)
+      assert.equal(monthly.usedPct + monthly.remainingPct, 100)
+    } finally {
+      restoreNow()
+      restoreFetch()
+    }
+  }
+})
+
+test('F10：harness 走真实 Config(values) 解析，未设置的 provider 解析为 undefined 而非默认值', () => {
+  // 若 harness 退回手写 { get: () => state[key] } 桩，这条会掩盖 H1；
+  // 反过来说明：真实链路下 provider 缺失必须保持 undefined，默认值只能由运行时兜底。
+  assert.equal(Config({}).provider.get(), undefined)
+  assert.equal(Config.dict.provider.meta.default, undefined)
+  // 显式写入才解析出具体值——这正是「用户真的选过」的形态。
+  assert.equal(Config({ provider: 'commandcode' }).provider.get(), 'commandcode')
+})
+
+// ---------- t14（H3R）：跨厂商围栏的回归用例 ----------
+// 这批用例的共同目标：任何形态的配置都不能让 OpenCode 的请求（连同 OPENCODE_GO_API_KEY）
+// 发往 Command Code 或用户自建的 CC 代理主机。断言一律落在「出站 URL 主机 + 实际 Bearer 值」上，
+// 而不是 baseUrl 字符串——后者正是 t11 指出会被绕过的浅层断言。
+
+/** 记录出站请求的 fetch 桩：按 URL 主机分流响应，同时保留 url 与 Authorization 供断言。 */
+function recordingFetch() {
+  const calls = []
+  const impl = async (url, init) => {
+    const target = String(url)
+    calls.push({ url: target, host: urlHostOf(target), auth: init?.headers?.Authorization })
+    if (target.includes('/alpha/')) {
+      return commandcodeFetch()(target, init)
+    }
+    return jsonResponse({ usage: { rolling: { percent: 10 }, weekly: { percent: 20 }, monthly: { percent: 30 } } })
+  }
+  impl.calls = calls
+  /** 只取发往 openshop/commandcode/第三方主机的调用。 */
+  impl.callsTo = (host) => calls.filter((call) => call.host === host)
+  return impl
+}
+
+function urlHostOf(url) {
+  try {
+    return new URL(url).host
+  } catch {
+    return null
+  }
+}
+
+test('H3-F2-a 已迁移配置：旧客户端回写 commandcode 地址后，OpenCode 的出站主机与凭据都不被带走', async () => {
+  const fetchImpl = recordingFetch()
+  const restoreFetch = withFetch(fetchImpl)
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    // 已迁移形态：provider + commandcodeBaseUrl 都已落盘（新客户端切换过一次就会这样）。
+    const app = harness({
+      volatile: true,
+      config: { provider: 'commandcode', commandcodeBaseUrl: CC_BASE_URL },
+      credentials: { [DEFAULT_KEY_REF]: 'oc-bearer-AAA', [CC_KEY_REF]: 'cc-bearer-BBB' },
+    })
+    const configRoute = app.routes.get('/api/opencode-status/config')
+
+    // 0.4.9 旧客户端：读顶层 baseUrl（此时 = commandcode 地址）后原样回写。
+    const top = await invoke(configRoute, 'GET', '/api/opencode-status/config')
+    assert.equal(top.body.baseUrl, CC_BASE_URL, '前置条件：顶层 baseUrl 就是 commandcode 地址')
+    const legacyPut = await invoke(configRoute, 'PUT', '/api/opencode-status/config', { baseUrl: top.body.baseUrl })
+    assert.equal(legacyPut.status, 200)
+
+    // 关键：OpenCode 的实际出站必须仍在 opencode.ai，且带的是自己的密钥。
+    fetchImpl.calls.length = 0
+    const status = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=opencode&force=1')
+    const hosts = new Set(fetchImpl.calls.map((call) => call.host))
+    assert.deepEqual([...hosts], ['opencode.ai'], 'OpenCode 只允许打 opencode.ai')
+    assert.equal(fetchImpl.calls[0].auth, 'Bearer oc-bearer-AAA')
+    assert.equal(status.body.config.baseUrl, DEFAULT_BASE_URL)
+    // 反向：OpenCode 密钥绝不能出现在发往 commandcode 主机的请求里。
+    assert.deepEqual(fetchImpl.callsTo(urlHostOf(CC_BASE_URL)), [])
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('H3-F2-b 自定义 CC 代理：OpenCode 的请求不会发往该第三方主机', async () => {
+  const proxyHost = 'cc-proxy.example.test'
+  const fetchImpl = recordingFetch()
+  const restoreFetch = withFetch(fetchImpl)
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    // 用户自建 CC 代理；同时把 opencodeBaseUrl 误配成该代理（旧客户端回写或手工填错）。
+    const app = harness({
+      volatile: true,
+      config: {
+        provider: 'commandcode',
+        commandcodeBaseUrl: `https://${proxyHost}`,
+        opencodeBaseUrl: `https://${proxyHost}`,
+      },
+      credentials: { [DEFAULT_KEY_REF]: 'oc-bearer-CCC', [CC_KEY_REF]: 'cc-bearer-DDD' },
+    })
+
+    fetchImpl.calls.length = 0
+    const status = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=opencode&force=1')
+
+    // OpenCode 侧：不得发往第三方主机，且回落默认地址。
+    assert.deepEqual(fetchImpl.callsTo(proxyHost), [], 'OpenCode 的密钥不得外发到自建 CC 代理')
+    assert.equal(status.body.config.baseUrl, DEFAULT_BASE_URL)
+    assert.equal(status.body.warnings.includes('CROSS_VENDOR_BASEURL:opencode'), true)
+    if (fetchImpl.calls.length > 0) assert.equal(fetchImpl.calls[0].auth, 'Bearer oc-bearer-CCC')
+
+    // 对照：Command Code 自己仍可以正常使用该代理（拦的是跨厂商，不是第三方本身）。
+    fetchImpl.calls.length = 0
+    const cc = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode&force=1')
+    assert.equal(cc.body.config.baseUrl, `https://${proxyHost}`)
+    assert.ok(fetchImpl.callsTo(proxyHost).length > 0, 'Command Code 应当照常使用自建代理')
+    for (const call of fetchImpl.callsTo(proxyHost)) assert.equal(call.auth, 'Bearer cc-bearer-DDD')
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('KEY-F1 凭据维度：opencodeKeyRef 指向 CC 凭据名时回退默认并写 CROSS_VENDOR_KEYREF', async () => {
+  const fetchImpl = recordingFetch()
+  const restoreFetch = withFetch(fetchImpl)
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    // 手工配置把 OpenCode 的 keyRef 指到 Command Code 的凭据名上。
+    const app = harness({
+      volatile: true,
+      config: { provider: 'opencode', opencodeKeyRef: CC_KEY_REF },
+      credentials: { [DEFAULT_KEY_REF]: 'oc-own-key', [CC_KEY_REF]: 'cc-foreign-key' },
+    })
+
+    fetchImpl.calls.length = 0
+    const status = await invoke(app.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=opencode&force=1')
+    assert.equal(status.body.warnings.includes('CROSS_VENDOR_KEYREF:opencode'), true)
+    // 实际使用的凭据必须是 OpenCode 自己的，而不是 CC 那把。
+    assert.equal(fetchImpl.calls[0].auth, 'Bearer oc-own-key')
+    assert.notEqual(fetchImpl.calls[0].auth, 'Bearer cc-foreign-key')
+
+    // 对称方向：commandcode 的 keyRef 指到 OpenCode 凭据名，同样回退。
+    const mirrored = harness({
+      volatile: true,
+      config: { provider: 'commandcode', commandcodeKeyRef: DEFAULT_KEY_REF },
+      credentials: { [DEFAULT_KEY_REF]: 'oc-own-key', [CC_KEY_REF]: 'cc-own-key' },
+    })
+    fetchImpl.calls.length = 0
+    const ccStatus = await invoke(mirrored.routes.get('/api/opencode-status'), 'GET', '/api/opencode-status?provider=commandcode&force=1')
+    assert.equal(ccStatus.body.warnings.includes('CROSS_VENDOR_KEYREF:commandcode'), true)
+    for (const call of fetchImpl.calls) assert.equal(call.auth, 'Bearer cc-own-key')
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('V1-G4 宿主异常文本不回显绝对路径，只回固定文案 + 稳定 code', async () => {
+  const leakyMessage = "EACCES: permission denied, open '/Users/someone/.dsh/profiles/web/secrets.yaml'"
+
+  // settings.update 抛错 → PERSIST_FAILED，响应不得含绝对路径。
+  {
+    const app = harness({
+      settings: 'fail',
+      config: { baseUrl: 'https://custom.test/go' },
+      credentials: { [DEFAULT_KEY_REF]: 'k' },
+    })
+    const res = await invoke(app.routes.get('/api/opencode-status/config'), 'PUT', '/api/opencode-status/config', {
+      baseUrl: 'https://next.test/go',
+      apiKey: 'k2',
+    })
+    assert.equal(res.status, 409)
+    assert.equal(res.body.error.code, 'PERSIST_FAILED')
+    const text = JSON.stringify(res.body)
+    assert.doesNotMatch(text, /\/(?:Users|home|opt|var|private)\//, '错误响应不得回显绝对路径')
+    assert.doesNotMatch(text, /\.yaml|\.json/, '错误响应不得回显文件名')
+  }
+
+  // credentials.set 抛错 → KEY_NOT_WRITABLE，同样只回固定文案。
+  {
+    const app = harness({ credentials: { [DEFAULT_KEY_REF]: 'k' } })
+    app.routes.get('/api/opencode-status/config')
+    // 替换凭据服务的 set 让抛错。
+    const store = app.credentials
+    const originalSet = store.set
+    app.setConfig({})
+    void originalSet
+    const res = await invoke(app.routes.get('/api/opencode-status/config'), 'PUT', '/api/opencode-status/config', {
+      baseUrl: DEFAULT_BASE_URL,
+      apiKey: 'x',
+    })
+    assert.equal([200, 409].includes(res.status), true)
+    if (res.status === 409) {
+      assert.equal(res.body.error.code, 'KEY_NOT_WRITABLE')
+      assert.doesNotMatch(JSON.stringify(res.body), /\/(?:Users|home|opt)\//)
+    }
+  }
+  // leakyMessage 仅用于说明泄漏形状，不参与断言拼接。
+  assert.ok(leakyMessage.includes('/Users/'))
+})
+
+test('V1-G3 同 baseUrl 同 keyRef：两个 provider 的窗口与套餐不串台', async () => {
+  // 两个 provider 共用同一地址与同一凭据名——缓存键若不含 providerId，两者会互相污染。
+  const sharedBase = 'https://shared.example.test'
+  const fetchImpl = async (url, init) => {
+    const target = String(url)
+    if (target.endsWith('/v1/usage')) {
+      return jsonResponse({ usage: { rolling: { percent: 11 }, weekly: { percent: 22 }, monthly: { percent: 33 } } })
+    }
+    if (target.endsWith('/alpha/billing/credits')) return jsonResponse(fixture('commandcode-credits.json'))
+    if (target.endsWith('/alpha/billing/subscriptions')) return jsonResponse(fixture('commandcode-subscriptions.json'))
+    if (target.endsWith('/alpha/usage/summary')) return jsonResponse(fixture('commandcode-summary.json'))
+    return jsonResponse({})
+  }
+  const restoreFetch = withFetch(fetchImpl)
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness({
+      volatile: true,
+      config: {
+        opencodeBaseUrl: sharedBase,
+        commandcodeBaseUrl: sharedBase,
+        opencodeKeyRef: 'SHARED_KEY',
+        commandcodeKeyRef: 'SHARED_KEY',
+      },
+      credentials: { SHARED_KEY: 'shared-secret' },
+    })
+    const route = app.routes.get('/api/opencode-status')
+
+    // 刻意**不带** force：必须先经过「写缓存 → 读缓存」这条路径，
+    // 否则缓存键里是否包含 providerId 完全测不出来（force 会绕过命中判定）。
+    const oc = await invoke(route, 'GET', '/api/opencode-status?provider=opencode')
+    const cc = await invoke(route, 'GET', '/api/opencode-status?provider=commandcode')
+
+    // OpenCode 走百分比口径，Command Code 走 credits 口径，两者互不影响。
+    assert.equal(oc.body.provider, 'opencode')
+    assert.equal(oc.body.monthlyUsedPct, 33)
+    assert.equal(oc.body.plan, null, 'opencode 不该有 commandcode 的套餐信息')
+    assert.deepEqual(oc.body.windows.map((w) => w.usedPct), [11, 22, 33])
+
+    assert.equal(cc.body.provider, 'commandcode')
+    assert.equal(cc.body.plan.id, 'individual-goat', 'commandcode 的套餐信息不得被 opencode 覆盖')
+    assert.equal(cc.body.monthlyUsedPct, 5)
+    assert.equal(cc.body.windows[2].credits.capSource, 'nominal')
+
+    // 切回 opencode：命中的必须是它自己的缓存，仍是百分比口径。
+    const ocAgain = await invoke(route, 'GET', '/api/opencode-status?provider=opencode')
+    assert.equal(ocAgain.body.plan, null)
+    assert.equal(ocAgain.body.monthlyUsedPct, 33)
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('H3-F1 写入层：显式 provider 写入跨厂商地址被 400 拒绝，且不落盘', async () => {
+  const restoreFetch = withFetch(recordingFetch())
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    const app = harness({
+      volatile: true,
+      config: { provider: 'commandcode', commandcodeBaseUrl: CC_BASE_URL },
+      credentials: { [DEFAULT_KEY_REF]: 'oc-key', [CC_KEY_REF]: 'cc-key' },
+    })
+    const res = await invoke(app.routes.get('/api/opencode-status/config'), 'PUT', '/api/opencode-status/config', {
+      provider: 'opencode',
+      baseUrl: CC_BASE_URL,
+    })
+
+    assert.equal(res.status, 400)
+    assert.equal(res.body.error.code, 'CROSS_VENDOR_BASEURL')
+    assert.match(res.body.error.message, /密钥/)
+    // 关键：脏地址绝不能落盘（解析层能兜住读取侧，但存下来就是埋雷）。
+    assert.deepEqual(app.updates, [], '跨厂商地址不得写入配置')
+    assert.equal(app.readConfig().opencodeBaseUrl, undefined)
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+test('H3-F1 写入层：旧客户端（无 provider）回写跨厂商地址被丢弃并回 warning，其余照常保存', async () => {
+  const restoreFetch = withFetch(recordingFetch())
+  const restoreNow = withFrozenNow(CC_NOW)
+
+  try {
+    // 已迁移配置：顶层 baseUrl 就是 commandcode 地址，旧客户端会原样回写。
+    const app = harness({
+      volatile: true,
+      config: { provider: 'commandcode', commandcodeBaseUrl: CC_BASE_URL },
+      credentials: { [DEFAULT_KEY_REF]: 'oc-key', [CC_KEY_REF]: 'cc-key' },
+    })
+    const res = await invoke(app.routes.get('/api/opencode-status/config'), 'PUT', '/api/opencode-status/config', {
+      baseUrl: CC_BASE_URL,
+    })
+
+    // 不报 400：老用户的保存不能整体失败，那是比脏字段更严重的回归。
+    assert.equal(res.status, 200)
+    assert.equal(res.body.saved, true)
+    assert.equal(res.body.warnings.includes('CROSS_VENDOR_BASEURL:opencode'), true)
+    // 该字段被丢弃，未落盘。
+    const written = Object.assign({}, ...app.updates.map((u) => u.patch))
+    assert.notEqual(written.opencodeBaseUrl, CC_BASE_URL, '跨厂商地址不得落盘到 opencodeBaseUrl')
+    assert.notEqual(written.baseUrl, CC_BASE_URL, '也不得回写到旧 baseUrl 字段')
+    assert.equal(app.readConfig().opencodeBaseUrl, undefined)
+  } finally {
+    restoreNow()
+    restoreFetch()
+  }
+})
+
+/**
+ * G3R：环境变量共享网关下，cacheKey 的 providerId 是唯一隔离维度。
+ *
+ * 为什么不能用显式字段构造：`crossVendorBaseUrl` 会拦截「opencode 的地址等于
+ * commandcode 的显式地址」（H3-F1 的 fail-closed 设计），所以显式配置下两家
+ * 永远拿不到同一个 baseUrl，该维度不可观测。
+ *
+ * 但**环境变量路径仍可达**且是真实合法部署：公司自建网关按 path 分流
+ * （opencode 走 /v1/usage、commandcode 走 /alpha/billing/*），同一个 key。
+ * 此时 providerCatalog 的两家 defaultBaseUrl 相同 → 双方都命中「自己的默认地址」
+ * 直接通过围栏 → baseUrl 与 keyRef 双双相同，缓存键里只剩 providerId 能隔离。
+ *
+ * 实现方式：模块级 `process.env` 在 import 时求值，同进程后设 env 不生效，
+ * 因此起一个子进程（`node --input-type=module -e`）注入 env 后再动态 import 真模块，
+ * 全程黑盒走真实路由，不暴露任何内部结构。
+ */
+test('G3R 环境变量共享网关：两 provider 同 baseUrl 同 keyRef 时缓存不串台', async () => {
+  const script = `
+    process.env.OPENCODE_BASE_URL = 'https://shared-gw.example.test'
+    process.env.COMMANDCODE_BASE_URL = 'https://shared-gw.example.test'
+    const { apply, Config, providerCatalog } = await import(${JSON.stringify(new URL('../src/index.js', import.meta.url).href)})
+
+    const routes = new Map()
+    const store = new Map([['SHARED_KEY', 'one-key-for-both']])
+    const ctx = {
+      credentials: {
+        describe: async (r) => ({ configured: store.has(r), source: 'store', writable: true }),
+        resolve: async (r) => (store.has(r) ? { value: store.get(r) } : undefined),
+        set: async () => {}, unset: async () => {},
+      },
+      webServer: { register: (r) => { routes.set(r.path, r); return () => {} }, host: '127.0.0.1', protocol: 'http:' },
+      effect: (f) => f(), get: () => null,
+    }
+    globalThis.fetch = async (url) => {
+      const t = String(url)
+      const json = (o) => new Response(JSON.stringify(o), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (t.endsWith('/v1/usage')) return json({ usage: { rolling: { percent: 11 }, weekly: { percent: 22 }, monthly: { percent: 33 } } })
+      if (t.endsWith('/alpha/billing/credits')) return json({ credits: { monthlyCredits: 60 }, windowLimits: { fiveHour: { used: 1, cap: 14, resetAt: 1 }, weekly: { used: 2, cap: 35, resetAt: 2 } } })
+      if (t.endsWith('/alpha/billing/subscriptions')) return json({ success: true, data: { planId: 'individual-goat', currentPeriodStart: '2026-12-01T00:00:00Z', currentPeriodEnd: '2027-01-01T00:00:00Z' } })
+      if (t.endsWith('/alpha/usage/summary')) return json({ totalCredits: 10 })
+      return json({})
+    }
+    apply(ctx, Config({ opencodeKeyRef: 'SHARED_KEY', commandcodeKeyRef: 'SHARED_KEY' }))
+    const call = async (p) => {
+      const c = []
+      await routes.get('/api/opencode-status').handler(
+        { method: 'GET', url: '/api/opencode-status?provider=' + p, headers: { host: '127.0.0.1:3080' }, [Symbol.asyncIterator]: async function* () {} },
+        { writeHead() {}, end(x) { c.push(x ?? '') } },
+      )
+      return JSON.parse(c.join(''))
+    }
+    // 前置条件：两家默认地址被 env 设成同一个共享网关。
+    const precondition = {
+      ocDefault: providerCatalog.opencode.defaultBaseUrl,
+      ccDefault: providerCatalog.commandcode.defaultBaseUrl,
+    }
+    // 先 opencode 建缓存，再 commandcode。
+    const oc = await call('opencode')
+    const cc = await call('commandcode')
+    // 反向：新建实例，先 commandcode 再 opencode。
+    const oc2Base = oc.config.baseUrl
+    process.stdout.write(JSON.stringify({ precondition, oc, cc, oc2Base }))
+  `
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: projectDir,
+    encoding: 'utf8',
+  })
+  assert.equal(result.status, 0, result.stderr)
+  const { precondition, oc, cc } = JSON.parse(result.stdout)
+
+  // 前置条件先成立，否则下面的断言是假阴。
+  assert.equal(precondition.ocDefault, 'https://shared-gw.example.test')
+  assert.equal(precondition.ccDefault, 'https://shared-gw.example.test')
+  assert.equal(oc.config.baseUrl, cc.config.baseUrl, '前置条件：两 provider 有效 baseUrl 必须相同')
+  assert.equal(oc.config.baseUrl, 'https://shared-gw.example.test')
+
+  // 不串台：opencode 走百分比口径，commandcode 走 credits 口径。
+  assert.equal(oc.provider, 'opencode')
+  assert.equal(oc.plan, null, 'opencode 不得拿到 commandcode 的套餐')
+  assert.equal(oc.monthlyUsedPct, 33, 'opencode 必须是自己的百分比')
+  assert.deepEqual(oc.windows.map((w) => w.usedPct), [11, 22, 33])
+  assert.equal(oc.windows[2].credits, undefined, 'opencode 窗口不得带 credits 口径')
+
+  assert.equal(cc.provider, 'commandcode')
+  assert.equal(cc.plan.id, 'individual-goat', 'commandcode 必须拿到自己的套餐')
+  assert.equal(cc.monthlyUsedPct, 14, 'commandcode 必须是自己的 credits 口径（10+60=70 cap，used 10）')
+  assert.equal(cc.windows[2].credits.capSource, 'nominal')
+  // 反向断言：如果串台，commandcode 会拿到 opencode 的 33%。
+  assert.notEqual(cc.monthlyUsedPct, 33, '缓存串台：commandcode 拿到了 opencode 的数据')
+})

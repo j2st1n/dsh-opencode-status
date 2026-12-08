@@ -1,7 +1,7 @@
 {
   "name": "dsh-opencode-status",
-  "version": "0.4.9",
-  "description": "OpenCode GO quota status panel for DeepSeek Harness: click to open a usage panel with manual refresh, per-window remaining quota, a hover overview card, and in-app connection settings",
+  "version": "0.5.0",
+  "description": "OpenCode GO and Command Code quota status panel for DeepSeek Harness: switch providers in one usage panel, follow the current session's model provider by default, with per-window remaining quota (percentages for OpenCode, credits for Command Code), manual refresh, a hover overview card, and grouped in-app connection settings",
   "type": "module",
   "license": "Apache-2.0",
   "keywords": [
@@ -10,6 +10,9 @@
     "dsh-plugin",
     "opencode",
     "opencode-go",
+    "commandcode",
+    "command-code",
+    "credits",
     "status-panel"
   ],
   "exports": {

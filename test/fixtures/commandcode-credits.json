@@ -1,0 +1,16 @@
+{
+  "credits": {
+    "monthlyCredits": 66.5,
+    "purchasedCredits": 0,
+    "freeCredits": 0,
+    "belowThreshold": false,
+    "creditThreshold": 0
+  },
+  "windowLimits": {
+    "limited": true,
+    "exceeded": null,
+    "fiveHour": { "used": 4.6666666, "cap": 14, "exceeded": false, "resetAt": 1796673351123 },
+    "weekly": { "used": 17.5, "cap": 35, "exceeded": false, "resetAt": 1797260151123 }
+  },
+  "sandboxAccess": true
+}

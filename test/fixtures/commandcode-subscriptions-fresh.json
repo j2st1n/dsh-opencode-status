@@ -1,0 +1,11 @@
+{
+  "success": true,
+  "data": {
+    "status": "active",
+    "planId": "individual-goat",
+    "quantity": 1,
+    "cancelAtPeriodEnd": false,
+    "currentPeriodStart": "2026-12-08T00:05:00.000Z",
+    "currentPeriodEnd": "2027-01-08T00:05:00.000Z"
+  }
+}

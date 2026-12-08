@@ -1,0 +1,16 @@
+{
+  "totalCount": 12,
+  "completedCount": 12,
+  "failedCount": 0,
+  "totalCost": 3.5,
+  "totalCredits": 3.5,
+  "totalFreeCredits": 0,
+  "totalMonthlyCredits": 3.5,
+  "totalPurchasedCredits": 0,
+  "totalTokensIn": 120000,
+  "totalTokensOut": 3400,
+  "totalTokens": 123400,
+  "periodBasis": "billing-period",
+  "periodStart": "2026-12-01T00:00:00.000Z",
+  "daily": []
+}

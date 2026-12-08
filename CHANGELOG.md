@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.0
+
+- **新增 Command Code 支持，与 OpenCode GO 并存于同一个用量面板**：
+  - 宿主端把数据源抽成 provider 适配层（`opencode` / `commandcode`），路由与缓存只消费归一化后的 `rolling`(5h) / `weekly`(周) / `monthly`(月) 三窗口状态。OpenCode 仍读 `GET {baseUrl}/v1/usage`；Command Code 读 API 根上的三个只读端点 `GET /alpha/billing/credits`、`GET /alpha/billing/subscriptions`、`GET /alpha/usage/summary`。
+  - Command Code 的 5h 与周窗口取 `windowLimits.{fiveHour,weekly}` 的 `used` / `cap`（credits 单位，实时值），`exceeded: true` 映射为 `rate-limited`；月窗口按 `planId` 的名义月上限出百分比，并用 `usage/summary` 已用 credits 与 `billing/credits` 剩余 credits 交叉核对：偏差 ≤5% 用名义值，>5% 改用实测值并写 `MONTH_CAP_LIVE`；计费周期开始 10 分钟内先不输出月百分比（`PERIOD_FLIP_GUARD`）；未知 `planId` 写 `PLAN_UNKNOWN` 并退回实测上限。
+  - 三端点并行请求、**按端点降级**：额度来源（credits）失败时三个窗口一起降级为「数据不可用」但仍返回结构化状态；subscriptions 失败只丢套餐名与月重置时刻；usage/summary 失败只改月已用量口径。任一情况都写稳定 warning code，不整体抛错。
+  - 百分比口径：OpenCode 沿用上游 percent；Command Code 由 `round((1 - used/cap) * 100)` 得剩余、再派生已用，同一窗口剩余与已用恒和 100。两者都经宿主取整并钳制到 0–100。
+- **路由参数与缓存隔离**：`GET /api/opencode-status`、`GET /api/opencode-status/config` 接受 `?provider=` 临时切换数据源，`POST /api/opencode-status/sync` 接受 query 或 body 的 `provider`，`PUT /api/opencode-status/config` 用 `body.provider` 决定本次保存作用于哪个 provider；非法值统一 `400 INVALID`。状态缓存改为按 `provider|baseUrl|keyRef` 分键（容量上限 8，正常使用最多 2 条），切换 provider 立即重新拉取，切回仍是有效期的旧 provider 直接复用其那份结果；「上次同步」时间也按同一键隔离，不会被另一个 provider 的时间串台。
+- **客户端 provider 切换**：用量视图顶部新增分段控件（`radiogroup` 语义、两个真按钮、键盘可达），未配置密钥的一侧带小圆点提示；切换时清空旧 provider 的窗口数据避免串台，并按新 provider 重新拉取。footer 按钮、悬浮微卡、面板标题与 `aria-label` 都跟随当前 provider 名称（响应 `label` 为权威，本地表只做服务端不可达时的兜底）。
+- **默认跟随当前会话模型所属服务商**：首屏（footer 与面板共用的 `useDetectedProvider`）通过槽位标准 props 的 `useSessions` 读主视图会话（`retainedBy.mainView > 0`）的 `modelSelection` 投影，取 `next ?? lastUsed` 的 `provider`，只认 `opencode-go → opencode`、`commandcode-goat → commandcode`，并按名字含 `opencode` / `commandcode` 放宽；**任何其它值 / 读不到 / 列表未就绪 / 无会话 / 重连期间投影被清空 / 异常一律回退 Command Code**。全程 `try/catch` 静默降级；走订阅而非轮询，重连清空投影的窗口里保留上一次判定值，避免面板闪回。
+- **手选优先并持久化**：用户手动切换后本次页面会话内不再被推断覆盖；手选值另存 `localStorage`（键 `dsh-opencode-status.provider`，只记用户显式选择；`localStorage` 不可用时静默跳过）。首屏判定顺序为「手选记忆 > 会话投影推断 > Command Code 回退」，因此页面重新加载后会先恢复上次手选并视为已钉住，只有没有记忆时才按会话模型推断。
+- **设置视图按服务商分组**：一次 `GET /config` 返回两套 provider 视图（含各自 `baseUrl` / `keyRef` / 密钥掩码与 `configured` 状态），设置视图据此渲染两个分组，保存只提交本组（`body.provider`），不会顺手改另一个服务商的配置；月窗口在 Command Code 下追加「套餐月额度 N credits · 剩余 M」说明行，OpenCode 不追加（口径不同，不能一概而论）。
+- **兼容旧配置与旧客户端**：旧版单 provider 字段 `baseUrl` / `keyRef` 仍可读，只作为 OpenCode GO 的别名；只有「旧字段被改过且没有任何新式字段」的旧条目才映射回 opencode，老用户的地址与凭据名保持不变。旧客户端（body 无 `provider`）的 PUT 仍只写旧字段、不改 `provider`，避免浏览器缓存里的旧版把用户刚选好的 provider 悄悄改回 opencode。新用户未显式配置时默认 `commandcode`。
+- **错误口径结构化**：上游状态映射为稳定错误码（`AUTH_FAILED` / `UPSTREAM_FORBIDDEN` / `NOT_FOUND` / `RATE_LIMITED` / `GATEWAY_ERROR` / `UPSTREAM_REJECTED` / `TIMEOUT` / `NETWORK_ERROR`），响应只暴露 `code` / `message` / `status` / `endpoint`，不含请求头或上游响应体（上游可能回显凭据或账号标识）。
+- **文档与版本**：README 新增「支持的服务」与「默认策略」两节，修正 0.4.x「上游只提供百分比、没有余额接口」的一概而论（该结论只对 OpenCode 成立，Command Code 有 credits 余额与套餐上限）；SECURITY 补出 `api.commandcode.ai` 的 `/alpha/*` 只读 GET、Bearer 凭据与「alpha 属官方 CLI 内部接口、字段可能变更、插件按缺失降级」的边界，既有围栏说明未改；`package.json` 版本升至 `0.5.0`，`description` / `keywords` 覆盖 Command Code。
+- **测试**：`npm test` 121/121 通过（0.4.9 基线 46，新增 75）。新增覆盖 commandcode 三端点归一化与 credits 口径、百分比互斥取整、超额映射、5% 容差与 `MONTH_CAP_LIVE`、周期翻转保护与 10 分钟边界、单端点降级与稳定 warning code、结构化错误不含密钥、`?provider=` 覆盖与缓存隔离、`POST /sync` 的 query/body provider 与非法值 400、`GET /config` 两套视图、旧配置与旧客户端 PUT 兼容、`PUT` 带 provider 落盘、Base URL 误填后缀纠正、`needs_config` 按 provider 提示，以及客户端侧的 provider 名映射、会话投影推断与回退、手选记忆优先、切换状态机与围栏不回归。另补跨厂商凭据围栏（`CROSS_VENDOR_BASEURL` / `CROSS_VENDOR_KEYREF`，解析层 + 写入层双层校验，变异自检确认可杀死）、`cacheKey` 的 provider 隔离维度（环境变量共享网关场景）、宿主异常文本不回显绝对路径。
+
 ## 0.4.9
 
 - 文档同步：`SECURITY.md` 新增来源围栏说明——各路由以 `kind: 'exact'` 注册会绕过宿主 `/api` 前缀准入，插件自补等价围栏（Host 白名单、拒绝 `Sec-Fetch-Site: cross-site`、Origin 同 authority），伪造来源返回 403；写请求另加 `application/json` 校验且在解析请求体之前拦截。同时说明围栏在宿主 `ctx.get('connection')` 返回 `null` 时回退到本地等价实现并仍拒绝不可信来源（有回归用例覆盖），并明确边界：只防浏览器来源与 DNS rebinding，不防同主机其他进程。

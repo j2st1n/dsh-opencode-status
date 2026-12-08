@@ -1,0 +1,11 @@
+{
+  "success": true,
+  "data": {
+    "status": "active",
+    "planId": "enterprise-trial",
+    "quantity": 1,
+    "cancelAtPeriodEnd": false,
+    "currentPeriodStart": "2026-12-01T00:00:00.000Z",
+    "currentPeriodEnd": "2027-01-01T00:00:00.000Z"
+  }
+}
