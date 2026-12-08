@@ -1,16 +1,15 @@
 name: Publish
 
-# 只在推送到 v* 标签时发布，避免每次提交都触发。
-# 手动触发保留一个入口：工作流页面的 Run workflow（用于重试或补发）。
+# 只在推送到 v* 标签时发布；workflow_dispatch 保留手动重试入口。
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
 
-# 发布用 provenance 需要 id-token；checkout 需要 contents:read。
 permissions:
   contents: read
+  # OIDC 必需：npm 用它换取一次性的发布凭据，取代长期 NPM_TOKEN。
   id-token: write
 
 jobs:
@@ -23,22 +22,26 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          # 与 package.json engines.node >=20 对齐；选 22 是为了拿到支持 provenance 的 npm。
+          # Trusted Publishing 要求 Node >= 22.14.0、npm >= 11.5.1。
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
+          # 发布构建不走依赖缓存，避免缓存串味。
+          package-manager-cache: false
+
+      - name: Upgrade npm for trusted publishing
+        # Node 22 自带 npm 10.x，不满足 OIDC 发布要求的 11.5.1+。
+        run: npm install -g npm@latest && npm --version
 
       - name: Install dependencies
-        # 插件唯一运行期依赖是 @deepseek-ai/schemastery，测试还需要 React 等；
-        # 用 npm ci 保证锁文件一致性。
         run: npm ci
 
       - name: Run tests
-        # 发布前必须全绿：这次改动把测试从 46 条扩到 121 条。
+        # 发布前必须全绿：本轮把测试从 46 条扩到 121 条。
         run: npm test
 
       - name: Verify tag matches package.json version
         # 防止打了 v0.5.0 却发布 0.4.9 这类错配。
-        # 只在 tag 触发时校验；workflow_dispatch 没有 tag 上下文，跳过。
+        # workflow_dispatch 没有 tag 上下文，跳过校验。
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
@@ -50,8 +53,6 @@ jobs:
           fi
 
       - name: Publish to npm
-        # provenance 让 registry 记录构建来源，需要上面的 id-token: write。
-        # NPM_TOKEN 由仓库 Secrets 提供，只在发布这一步注入。
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        # 无需 token：npm CLI 自动检测 OIDC 环境并换取短期凭据。
+        # provenance 由 trusted publishing 自动生成，不需要 --provenance。
+        run: npm publish --access public
