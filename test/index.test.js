@@ -802,7 +802,7 @@ test('热改 baseUrl / keyRef 后缓存立即失效，下一次 GET 重新拉取
   }
 })
 
-test('package.json 版本与 CHANGELOG 顶部一致，并保留 DSH 0.2.x 兼容范围', () => {
+test('package.json 版本与 CHANGELOG 顶部一致，并声明 DSH 0.3.0-rc.2 兼容范围', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   const changelog = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8')
   // 版本号不再钉死：以 package.json 为唯一事实源，要求 CHANGELOG 顶部标题跟随同一版本。
@@ -811,10 +811,9 @@ test('package.json 版本与 CHANGELOG 顶部一致，并保留 DSH 0.2.x 兼容
   // 仍是合法的三段式 semver，避免版本字段被写成空串或非法值也能过。
   assert.match(manifest.version, /^\d+\.\d+\.\d+$/)
   assert.equal(manifest.engines.node, '>=20')
-  // DSH 兼容上界与插件自身版本无关，必须保持显式钉死（`<0.3.0-0` 让 0.3.0 的预发布版同样 UNMET）。
-  // 该范围语义由宿主 app-boot 的 evaluatePluginCompatibility 验证：
-  // 0.2.2-rc.1 → COMPATIBLE；0.3.0-rc.1 / 0.3.0-rc.2 / 0.3.0 → UNMET（见 CHANGELOG 0.2.1）。
-  assert.equal(manifest.engines.dsh, '>=0.2.0 <0.3.0-0')
+  // DSH 兼容范围必须显式钉死：下界要带 prerelease 后缀才能匹配运行版本 0.3.0-rc.2
+  // （`^0.3.0` 会拒绝它），上界为 0.4.0。
+  assert.equal(manifest.engines.dsh, '^0.3.0-rc.2')
 })
 
 test('CHANGELOG 顶部是当前发布版本，README 描述新的点击/刷新/设置/悬浮行为', () => {

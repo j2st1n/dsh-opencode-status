@@ -53,11 +53,12 @@ OpenCode GO 与 Command Code 用量面板插件（DeepSeek Harness）：侧栏�
 
 ## 安装与更新
 
-### 兼容性（DSH 0.2.x）
+### 兼容性（DSH 0.3.0-rc.2）
 
-- 本版本（`0.5.x`）面向 **DeepSeek Harness 0.2.x**；`package.json` 通过 `engines.dsh: ">=0.2.0 <0.3.0-0"` 声明兼容范围（上界带 `-0` 显式排除 0.3.0 的预发布版；宿主用 semver `includePrerelease` 校验，已用其 `evaluatePluginCompatibility` 验证 `0.2.2-rc.1` 为 COMPATIBLE、`0.3.0-rc.1`/`0.3.0-rc.2`/`0.3.0` 为 UNMET）。会话投影读取路径按 `0.2.2-rc.5` 安装目录源码核实，未在浏览器运行态复验。
-- DSH 0.2.x 移除了旧的插件配置注册接口，改为读取插件导出的 schemastery `Config`：地址与凭据名字段声明为 `volatile`，由宿主生成配置表单并以 live ref 传入 `apply(ctx, config)`。因此 `0.1.x` 及更早版本在 DSH 0.2.x 上无法激活，请升级到 `0.2.0` 或更高版本。
-- 升级方式：先把 DSH 升级到 0.2.x，再执行下面的安装命令（默认拉取 `@latest`），然后重启 `dsh web`。Base URL 会以插件配置写入当前 profile 的 `cordis.patch.yml`，API Key 仍保存在宿主凭据库，无需迁移。
+- 本版本（`0.6.x`）面向 **DeepSeek Harness 0.3.0-rc.2**；`package.json` 通过 `engines.dsh: "^0.3.0-rc.2"` 声明兼容范围：接受 `0.3.0-rc.2`、`0.3.0` 与后续的 `0.3.x`，拒绝 `0.4.0`。下界必须带 prerelease 后缀（`^0.3.0` 会拒绝 `0.3.0-rc.2`）。已在 0.3.0-rc.2 重启后确认插件装载（`fiberPhase=active`），面板 UI 待人工点按复验。
+- `0.6.0` 不再声明支持 DSH 0.2.x：仍在使用 DSH 0.2.x 的用户请留在 `0.5.0`，升级 DSH 到 0.3.0-rc.2 后再升级本插件。0.3.0-rc.2 升级审计确认本插件未命中破坏面，只是 `engines.dsh` 声明过窄。
+- DSH 0.2.x 起移除了旧的插件配置注册接口，改为读取插件导出的 schemastery `Config`：地址与凭据名字段声明为 `volatile`，由宿主生成配置表单并以 live ref 传入 `apply(ctx, config)`；0.3.0-rc.2 仍沿用这条路径。因此 `0.1.x` 及更早版本在新宿主上无法激活；在 DSH 0.3.0-rc.2 上请使用 `0.6.0`。
+- 升级方式：先把 DSH 升级到 0.3.0-rc.2，再执行下面的安装命令（默认拉取 `@latest`），然后重启 `dsh web`。Base URL 会以插件配置写入当前 profile 的 `cordis.patch.yml`，API Key 仍保存在宿主凭据库，无需迁移。
 
 ### 1. 官方 npm 安装（推荐）
 
@@ -73,7 +74,7 @@ dsh plugin --profile web add github:j2st1n/dsh-opencode-status
 
 > **说明**：
 > - 无需指定版本号，默认拉取 `@latest` 最新版本；
-> - 请使用 `0.2.0` 及以上版本，旧版无法在 DSH 0.2.x 上激活；
+> - 请使用 `0.6.0` 及以上版本（支持 DSH 0.3.0-rc.2）；`0.5.0` 及更早版本的 `engines.dsh` 只匹配 DSH 0.2.x，无法在 0.3 上激活；
 > - 安装后重启 `dsh web` 即可立即生效。
 
 ### 3. 卸载
@@ -95,7 +96,7 @@ dsh plugin --profile web remove dsh-opencode-status
 - **API Key**：粘贴对应服务商的 Key（也可直接写进上表的环境变量/宿主凭据库）。
 - 保存成功后自动回到用量视图，并按该服务商重新拉取用量；「取消」丢弃未保存的编辑并关闭面板，重新打开时表单从已保存配置重新渲染。
 
-配置存储方式（DSH 0.2.x）：
+配置存储方式（DSH 0.3.0-rc.2）：
 - **Base URL 与凭据名**属于插件 `Config` 的 `volatile` 字段，两套分别落盘：`opencodeBaseUrl` / `opencodeKeyRef` 与 `commandcodeBaseUrl` / `commandcodeKeyRef`；配置里另有一个 `provider` 字段作为面板与路由的默认数据源（请求上的 `?provider=` 只临时覆盖、不落盘，设置页保存时才会写入它）。修改时通过宿主的 settings 服务写回当前 profile 条目（`opencode-status`），重启后依然生效；宿主未提供 settings 服务时，改地址会返回明确的错误响应，插件不会崩溃。
 - **API Key** 只写入宿主凭据库（分别引用 `OPENCODE_GO_API_KEY` 与 `COMMANDCODE_GOAT_API_KEY`），HTTP 响应仅返回 `••••` 加尾 4 位的掩码提示，不回传明文。
 - **兼容旧配置**：旧版的单 provider 字段 `baseUrl` / `keyRef` 仍然可读，只作为 OpenCode GO 的别名。只有旧字段被改过、且没有任何新式字段的旧条目才会被映射回 OpenCode GO，老用户的地址与凭据名保持不变。配置里完全没有 provider 信号时按凭据兜底：只配了 `OPENCODE_GO_API_KEY` 一个 Key 的老用户仍留在 OpenCode GO，其余（两个都配或都没配）落到默认的 Command Code。旧版客户端（不认识 `provider`）提交的保存请求仍只写旧字段，不会把用户刚选好的服务商改回 OpenCode GO。

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+- **DSH 支持范围改为 `^0.3.0-rc.2`**：`engines.dsh` 从 `>=0.2.0 <0.3.0-0` 改为 `^0.3.0-rc.2`（下界带 prerelease 后缀，才能匹配运行版本 `0.3.0-rc.2`；接受 `0.3.0` 与后续 `0.3.x`，拒绝 `0.4.0`）。0.3.0-rc.2 升级审计确认本插件未命中破坏面，只是版本声明过窄；已重启确认插件装载（`fiberPhase=active`）。
+- **不再声明支持 DSH 0.2.x**：仍在使用 DSH 0.2.x 的用户请留在 `0.5.0`，先升级 DSH 再升级本插件。由于 DSH 支持范围收窄，按 0.x 的 semver 约定升 minor；版本号同步升至 `0.6.0`（`package.json` / `package-lock.json` / 客户端文件头）。此前 DSH 0.3 适配只改了 `engines.dsh`，漏了版本号与文档，本次补齐。
+- README 兼容性小节与 `test/index.test.js` 的 `engines.dsh` 断言改用新范围；无运行时代码改动，`npm test` 121/121 通过。
+
 ## 0.5.0
 
 - **新增 Command Code 支持，与 OpenCode GO 并存于同一个用量面板**：
