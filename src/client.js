@@ -1,5 +1,5 @@
 /**
- * dsh-opencode-status — Client half (0.6.0).
+ * dsh-opencode-status — Client half (0.7.0).
  *
  * 槽位：
  *   sidebar.footer.action  常驻紧凑按钮（状态灯 + 当前服务商 + 月剩余摘要；点击打开用量面板）

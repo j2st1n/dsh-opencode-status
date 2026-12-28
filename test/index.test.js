@@ -802,7 +802,7 @@ test('热改 baseUrl / keyRef 后缓存立即失效，下一次 GET 重新拉取
   }
 })
 
-test('package.json 版本与 CHANGELOG 顶部一致，并声明 DSH 0.3.0-rc.2 兼容范围', () => {
+test('package.json 版本与 CHANGELOG 顶部一致，并声明 DSH 0.4.0-rc.1 兼容范围', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   const changelog = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8')
   // 版本号不再钉死：以 package.json 为唯一事实源，要求 CHANGELOG 顶部标题跟随同一版本。
@@ -811,9 +811,13 @@ test('package.json 版本与 CHANGELOG 顶部一致，并声明 DSH 0.3.0-rc.2 �
   // 仍是合法的三段式 semver，避免版本字段被写成空串或非法值也能过。
   assert.match(manifest.version, /^\d+\.\d+\.\d+$/)
   assert.equal(manifest.engines.node, '>=20')
-  // DSH 兼容范围必须显式钉死：下界要带 prerelease 后缀才能匹配运行版本 0.3.0-rc.2
-  // （`^0.3.0` 会拒绝它），上界为 0.4.0。
-  assert.equal(manifest.engines.dsh, '^0.3.0-rc.2')
+  // DSH 兼容范围必须显式钉死：下界要带 prerelease 后缀才能匹配运行版本 0.4.0-rc.1
+  // （`^0.4.0` 会拒绝它）；`^0.4.0-rc.1` 等价于上界 `<0.5.0-0`，拒绝 0.5.0 的预发布版。
+  assert.equal(manifest.engines.dsh, '^0.4.0-rc.1')
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
+  assert.match(readme, /### 兼容性（DSH 0\.4\.0-rc\.1）/)
+  assert.match(readme, /engines\.dsh: "\^0\.4\.0-rc\.1"/)
+  assert.match(changelog, /\*\*DSH 支持范围改为 `\^0\.4\.0-rc\.1`\*\*/)
 })
 
 test('CHANGELOG 顶部是当前发布版本，README 描述新的点击/刷新/设置/悬浮行为', () => {

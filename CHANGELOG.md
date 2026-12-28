@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0
+
+- **DSH 支持范围改为 `^0.4.0-rc.1`**：`engines.dsh` 从 `^0.3.0-rc.2` 改为 `^0.4.0-rc.1`（等价 `>=0.4.0-rc.1 <0.5.0-0`；下界带 prerelease 后缀才能匹配运行版本 `0.4.0-rc.1`，接受 `0.4.0` 与后续 `0.4.x`，拒绝 `0.5.0` 的预发布与正式版）。按 DSH 0.3.0-rc.2 至 0.4.0-rc.1 的升级指南与 0.4.0-rc.1 安装目录源码核对：本插件使用的 `webServer.register`/`host`/`protocol`、`credentials` 的 `resolve`/`describe`/`set`/`unset`、`settings.update`、schemastery `Config` 的 `volatile` 字段，以及客户端的 `__ModuleLoader__.load`、`slots`、`useSessions`/`modelSelection` 投影仍兼容，未命中破坏面，无运行时代码改动。本次未重启宿主，实际装载与面板 UI 待重启后人工复验。
+- **兼容声明改为仅面向 DSH 0.4.x**：`0.7.0` 不再声明支持 DSH 0.3.x，仍在使用 DSH 0.3.x 的用户请留在 `0.6.0`。因支持范围跨 minor 切换，按 0.x 的 semver 约定升 minor；版本号同步升至 `0.7.0`（`package.json` / `package-lock.json` / 客户端文件头）。
+- README 兼容性小节与 `test/index.test.js` 的 `engines.dsh` 断言改用新范围，并校验 README/CHANGELOG 与新声明一致；`node --test` 121/121 通过。
+
 ## 0.6.0
 
 - **DSH 支持范围改为 `^0.3.0-rc.2`**：`engines.dsh` 从 `>=0.2.0 <0.3.0-0` 改为 `^0.3.0-rc.2`（下界带 prerelease 后缀，才能匹配运行版本 `0.3.0-rc.2`；接受 `0.3.0` 与后续 `0.3.x`，拒绝 `0.4.0`）。0.3.0-rc.2 升级审计确认本插件未命中破坏面，只是版本声明过窄；已重启确认插件装载（`fiberPhase=active`）。
